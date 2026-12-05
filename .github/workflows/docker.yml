@@ -107,3 +107,50 @@ jobs:
       - name: Inspect image
         run: |
           docker buildx imagetools inspect ${{ env.REGISTRY_IMAGE }}:${{ steps.meta.outputs.version }}
+
+  # Deploy the new image by committing to queue-watcher/cluster-ops (Flux applies it within
+  # ~10 minutes): a push to main runs it on the canary (the `images:` override in
+  # zpl-canary/kustomization.yaml), a v* tag runs it in prod (the zpl-app manifests, and the
+  # canary override is dropped if it pinned this same build). Pushes with the write deploy
+  # key in secret CLUSTER_OPS_DEPLOY_KEY.
+  deploy:
+    runs-on: ubuntu-latest
+    needs: merge
+    if: github.event_name == 'push'
+    concurrency: cluster-ops-deploy-${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: queue-watcher/cluster-ops
+          ssh-key: ${{ secrets.CLUSTER_OPS_DEPLOY_KEY }}
+
+      - name: Bump the image and push
+        env:
+          IMAGE: ${{ env.REGISTRY_IMAGE }}
+          SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          app=clusters/caretly-eu/applications
+          canary=$app/zpl-canary/kustomization.yaml
+          subject=$(head -n1 <<< "$MESSAGE")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3 4 5; do
+            git fetch -q origin main && git reset -q --hard origin/main
+            if [ "$REF_TYPE" = tag ]; then
+              grep -rlF "image: $IMAGE:" $app/zpl-app | xargs sed -i -E "s|(image: $IMAGE):[^[:space:]]+|\1:$SHA|"
+              yq -i '.images = ((.images // []) | map(select(.name != strenv(IMAGE) or .newTag != strenv(SHA))))' $canary
+              msg="caretly-eu: prod runs ${IMAGE##*/} ${SHA::7} ($REF_NAME: $subject)"
+            else
+              yq -i '.images = ((.images // []) | map(select(.name != strenv(IMAGE))) + [{"name": strenv(IMAGE), "newTag": strenv(SHA)}])' $canary
+              msg="caretly-eu: canary runs ${IMAGE##*/} ${SHA::7} ($subject)"
+            fi
+            if git diff --quiet; then echo "Already running ${SHA::7}"; exit 0; fi
+            git commit -qam "$msg"
+            git push -q origin HEAD:main && exit 0
+            sleep $((attempt * 5))
+          done
+          echo "Could not push to cluster-ops"; exit 1

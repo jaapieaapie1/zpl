@@ -17,9 +17,9 @@
 use pdf_renderer::PdfRenderer;
 use png_renderer::PngRenderer;
 use wasm_bindgen::prelude::*;
-use zpl_parser::error::ParseError;
 use zpl_parser::Parser;
-use zpl_state_manager::{Page, StateManager, DEFAULT_DPMM, DPMM_VALUES};
+use zpl_parser::error::ParseError;
+use zpl_state_manager::{DEFAULT_DPMM, DPMM_VALUES, Page, StateManager};
 
 /// Values per element in [`Frame::elements`].
 const ELEMENT_STRIDE: usize = 8;
@@ -150,7 +150,11 @@ impl<'a> Utf16Offsets<'a> {
             byte -= 1;
         }
         let before = self.shrink.partition_point(|&(end, _)| end <= byte);
-        let shrink = if before == 0 { 0 } else { self.shrink[before - 1].1 };
+        let shrink = if before == 0 {
+            0
+        } else {
+            self.shrink[before - 1].1
+        };
         (byte - shrink) as u32
     }
 }
@@ -174,22 +178,36 @@ fn state(clock: f64, dpmm: u32) -> StateManager {
 
 /// `dpmm` if Zebra makes printheads of that resolution, else the default 8 dots/mm.
 fn resolution(dpmm: u32) -> u32 {
-    if DPMM_VALUES.contains(&dpmm) { dpmm } else { DEFAULT_DPMM }
+    if DPMM_VALUES.contains(&dpmm) {
+        dpmm
+    } else {
+        DEFAULT_DPMM
+    }
 }
 
 /// Renders page `page` (0-based, clamped to the last) of `zpl` to RGBA pixels and its
 /// element map. `debug` outlines every field.
 #[wasm_bindgen(js_name = renderRgba)]
-pub fn render_rgba(zpl: &str, clock: f64, debug: bool, page: u32, dpmm: u32) -> Result<Frame, ParseFailure> {
+pub fn render_rgba(
+    zpl: &str,
+    clock: f64,
+    debug: bool,
+    page: u32,
+    dpmm: u32,
+) -> Result<Frame, ParseFailure> {
     let dpmm = resolution(dpmm);
-    let (commands, spans) = Parser::with_dpmm(zpl, dpmm).parse_with_spans().map_err(|e| ParseFailure::new(zpl, e))?;
+    let (commands, spans) = Parser::with_dpmm(zpl, dpmm)
+        .parse_with_spans()
+        .map_err(|e| ParseFailure::new(zpl, e))?;
     let mut pages = state(clock, dpmm).process_pages_mapped(commands, &spans);
     let page_count = pages.len();
     let index = (page as usize).min(page_count - 1);
-    let (mut page, sources) = pages.swap_remove(index);
+    let (page, sources) = pages.swap_remove(index);
     // The free playground marks its output; clean labels come from the API with a key.
-    page.add_watermark(WATERMARK);
-    let Page { instructions, setup } = page;
+    let Page {
+        instructions,
+        setup,
+    } = page;
     let renderer = PngRenderer::for_page(&setup, debug);
     let (image, bounds) = renderer.render_with_bounds(&instructions);
 
@@ -197,8 +215,9 @@ pub fn render_rgba(zpl: &str, clock: f64, debug: bool, page: u32, dpmm: u32) -> 
     let mut elements = Vec::with_capacity(bounds.len() * ELEMENT_STRIDE);
     for (bounds, source) in bounds.iter().zip(&sources) {
         let Some(b) = bounds else { continue };
-        let (data_start, data_end) =
-            source.data.map_or((NONE, NONE), |d| (offsets.of(field_text_start(zpl, d)), offsets.of(d.end)));
+        let (data_start, data_end) = source.data.map_or((NONE, NONE), |d| {
+            (offsets.of(field_text_start(zpl, d)), offsets.of(d.end))
+        });
         elements.extend_from_slice(&[
             b.x,
             b.y,
@@ -216,17 +235,28 @@ pub fn render_rgba(zpl: &str, clock: f64, debug: bool, page: u32, dpmm: u32) -> 
     for rgb in image.as_raw().chunks_exact(3) {
         pixels.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
     }
-    Ok(Frame { width, height, pixels, elements, page: index as u32, page_count: page_count as u32 })
+    Ok(Frame {
+        width,
+        height,
+        pixels,
+        elements,
+        page: index as u32,
+        page_count: page_count as u32,
+    })
 }
 
 /// Renders `zpl` to a PDF file with a page per label.
 #[wasm_bindgen(js_name = renderPdf)]
 pub fn render_pdf(zpl: &str, clock: f64, dpmm: u32) -> Result<Vec<u8>, ParseFailure> {
     let dpmm = resolution(dpmm);
-    let commands = Parser::with_dpmm(zpl, dpmm).parse().map_err(|e| ParseFailure::new(zpl, e))?;
-    let mut pages = state(clock, dpmm).process_pages(commands);
-    pages.iter_mut().for_each(|p| p.add_watermark(WATERMARK));
-    let pages: Vec<_> = pages.iter().map(|p| (p.setup, p.instructions.as_slice())).collect();
+    let commands = Parser::with_dpmm(zpl, dpmm)
+        .parse()
+        .map_err(|e| ParseFailure::new(zpl, e))?;
+    let pages = state(clock, dpmm).process_pages(commands);
+    let pages: Vec<_> = pages
+        .iter()
+        .map(|p| (p.setup, p.instructions.as_slice()))
+        .collect();
     Ok(PdfRenderer::for_page(&pages[0].0).render_pages(&pages))
 }
 
@@ -279,7 +309,15 @@ mod tests {
 
     #[test]
     fn renders_rgba() {
-        let frame = render_rgba("^XA^PW100^LL50^FO10,10^A0N,20,20^FDhi^FS^XZ", 0.0, false, 0, 8).ok().unwrap();
+        let frame = render_rgba(
+            "^XA^PW100^LL50^FO10,10^A0N,20,20^FDhi^FS^XZ",
+            0.0,
+            false,
+            0,
+            8,
+        )
+        .ok()
+        .unwrap();
         assert_eq!((frame.width, frame.height), (100, 50));
         assert_eq!(frame.pixels.len(), 100 * 50 * 4);
         assert!(frame.pixels.chunks_exact(4).any(|p| p[0] == 0));
@@ -296,7 +334,10 @@ mod tests {
         let text: Vec<u16> = zpl.encode_utf16().collect();
         let slice = |a: u32, b: u32| String::from_utf16(&text[a as usize..b as usize]).unwrap();
         let text_element = &e[ELEMENT_STRIDE..];
-        assert_eq!(slice(text_element[4], text_element[5]), "^FO100,20^A0N,30,30^FDé ok^FS");
+        assert_eq!(
+            slice(text_element[4], text_element[5]),
+            "^FO100,20^A0N,30,30^FDé ok^FS"
+        );
         assert_eq!(slice(text_element[6], text_element[7]), "é ok");
     }
 
@@ -306,23 +347,42 @@ mod tests {
             let e = render_rgba(zpl, 0.0, false, 0, 8).ok().unwrap().elements;
             zpl.get(e[6] as usize..e[7] as usize).map(str::to_string)
         };
-        assert_eq!(text("^XA^FO10,10^A0N,30,30^FDabc^FS^XZ").as_deref(), Some("abc"));
-        assert_eq!(text("^XA^CC~~FO10,10~A0N,30,30~FDabc~FS~XZ").as_deref(), Some("abc"));
+        assert_eq!(
+            text("^XA^FO10,10^A0N,30,30^FDabc^FS^XZ").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            text("^XA^CC~~FO10,10~A0N,30,30~FDabc~FS~XZ").as_deref(),
+            Some("abc")
+        );
         // An empty ^FD draws nothing, so there is no element to click.
-        assert!(render_rgba("^XA^FO10,10^FD^FS^XZ", 0.0, false, 0, 8).ok().unwrap().elements.is_empty());
+        assert!(
+            render_rgba("^XA^FO10,10^FD^FS^XZ", 0.0, false, 0, 8)
+                .ok()
+                .unwrap()
+                .elements
+                .is_empty()
+        );
     }
 
     #[test]
     fn renders_pages() {
-        let zpl = "^XA^PW100^LL50^FO1,1^GB5,5,5^FS^XZ\n^XA^PQ2^PW200^FO10,10^SN1^FS^FO1,1^GB5,5,5^FS^XZ";
+        let zpl =
+            "^XA^PW100^LL50^FO1,1^GB5,5,5^FS^XZ\n^XA^PQ2^PW200^FO10,10^SN1^FS^FO1,1^GB5,5,5^FS^XZ";
         let frame = render_rgba(zpl, 0.0, false, 0, 8).ok().unwrap();
         assert_eq!((frame.page, frame.page_count, frame.width), (0, 3, 100));
         assert_eq!(frame.elements.len(), ELEMENT_STRIDE);
 
         let frame = render_rgba(zpl, 0.0, false, 2, 8).ok().unwrap();
-        assert_eq!((frame.page, frame.width, frame.elements.len()), (2, 200, 2 * ELEMENT_STRIDE));
+        assert_eq!(
+            (frame.page, frame.width, frame.elements.len()),
+            (2, 200, 2 * ELEMENT_STRIDE)
+        );
         // Copies map to the source of the label they repeat.
-        assert_eq!(&zpl[frame.elements[4] as usize..frame.elements[5] as usize], "^FO10,10^SN1^FS");
+        assert_eq!(
+            &zpl[frame.elements[4] as usize..frame.elements[5] as usize],
+            "^FO10,10^SN1^FS"
+        );
 
         // Past the end shows the last page.
         assert_eq!(render_rgba(zpl, 0.0, false, 9, 8).ok().unwrap().page, 2);
@@ -334,19 +394,31 @@ mod tests {
     #[test]
     fn dpmm_sizes_the_default_label() {
         let size = |dpmm| {
-            let frame = render_rgba("^XA^FO10,10^GB20,20,20^FS^XZ", 0.0, false, 0, dpmm).ok().unwrap();
+            let frame = render_rgba("^XA^FO10,10^GB20,20,20^FS^XZ", 0.0, false, 0, dpmm)
+                .ok()
+                .unwrap();
             (frame.width, frame.height)
         };
         assert_eq!(size(6), (608, 912));
         assert_eq!(size(12), (1200, 1800));
         assert_eq!(size(400), (812, 1218));
-        let pdf = render_pdf("^XA^FO10,10^GB20,20,20^FS^XZ", 0.0, 24).ok().unwrap();
+        let pdf = render_pdf("^XA^FO10,10^GB20,20,20^FS^XZ", 0.0, 24)
+            .ok()
+            .unwrap();
         assert!(String::from_utf8_lossy(&pdf).contains("/MediaBox [0 0 288 432]"));
     }
 
     #[test]
     fn half_density_scales_elements() {
-        let frame = render_rgba("^XA^JMB^PW100^LL50^FO10,10^GB20,10,10^FS^XZ", 0.0, false, 0, 8).ok().unwrap();
+        let frame = render_rgba(
+            "^XA^JMB^PW100^LL50^FO10,10^GB20,10,10^FS^XZ",
+            0.0,
+            false,
+            0,
+            8,
+        )
+        .ok()
+        .unwrap();
         assert_eq!((frame.width, frame.height), (200, 100));
         assert_eq!(&frame.elements[..4], &[20, 20, 40, 20]);
     }
@@ -363,6 +435,11 @@ mod tests {
 
     #[test]
     fn renders_pdf() {
-        assert!(render_pdf("^XA^FO10,10^A0N,20,20^FDhi^FS^XZ", 0.0, 8).ok().unwrap().starts_with(b"%PDF"));
+        assert!(
+            render_pdf("^XA^FO10,10^A0N,20,20^FDhi^FS^XZ", 0.0, 8)
+                .ok()
+                .unwrap()
+                .starts_with(b"%PDF")
+        );
     }
 }

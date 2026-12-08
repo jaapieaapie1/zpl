@@ -1,0 +1,15 @@
+[package]
+name = "svg-renderer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zpl-state-manager = { path = "../zpl-state-manager" }
+vector-layout = { path = "../vector-layout" }
+ttf-parser = "0.25"
+# ^GF bitmaps become 1-bit PNG data URIs.
+png = "0.18"
+base64 = "0.22"
+
+[dev-dependencies]
+zpl-parser = { path = "../zpl-parser" }

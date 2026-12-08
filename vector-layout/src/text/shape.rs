@@ -8,7 +8,7 @@
 //!   brackets mirrored) and drawn by the classic one-glyph-per-character code.
 //! - [`Mode::Shaped`]: shaping and/or OpenType on (scalable fonts): each line is split into
 //!   bidi runs, then into runs of one font and script, and every run is shaped by rustybuzz
-//!   with the font that gets embedded. Glyphs are placed with the shaped advances/offsets.
+//!   with the font the glyphs are drawn in. Glyphs are placed with the shaped advances/offsets.
 //!   Without bidi, runs are still shaped in their script's own direction (so joining and
 //!   required ligatures are right) but laid out in logical order, as nothing is reordered.
 //!
@@ -29,7 +29,7 @@ use unicode_script::{Script, UnicodeScript};
 use zpl_parser::command::TextLayout;
 
 use super::{resolve, Field};
-use crate::fonts::{FontKey, FontRegistry};
+use crate::fonts::{FontKey, Fonts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -267,7 +267,7 @@ impl ShapedLine {
 /// Shapes `text[line]` for `field`. `info` is the bidi analysis of `text` (`None` = no
 /// reordering). Joining looks at the line's text only.
 pub(super) fn shape(
-    fonts: &FontRegistry,
+    fonts: &Fonts,
     field: &Field,
     text: &str,
     line: Range<usize>,
@@ -316,7 +316,7 @@ pub(super) fn shape(
 /// one script, in logical order. Characters resolve through the field's fallback chain;
 /// marks and joiners stay with the preceding character's font when it has them, and
 /// script-neutral characters (spaces, digits, punctuation) never start a new script.
-fn segments(fonts: &FontRegistry, field: &Field, text: &str, run: Range<usize>, out: &mut Vec<(Range<usize>, FontKey)>) {
+fn segments(fonts: &Fonts, field: &Field, text: &str, run: Range<usize>, out: &mut Vec<(Range<usize>, FontKey)>) {
     let mut script = Script::Common;
     for (i, c) in text[run.clone()].char_indices() {
         let at = run.start + i..run.start + i + c.len_utf8();
@@ -349,7 +349,7 @@ fn segments(fonts: &FontRegistry, field: &Field, text: &str, run: Range<usize>, 
 /// direction (`Some(rtl)`), in logical order when shaped in the script's own direction (`None`).
 #[allow(clippy::too_many_arguments)]
 fn shape_segment(
-    fonts: &FontRegistry,
+    fonts: &Fonts,
     field: &Field,
     text: &str,
     seg: Range<usize>,

@@ -1,12 +1,12 @@
 //! 2D symbols (DataMatrix, PDF417, Aztec) as runs of filled module rectangles.
 
 use crate::barcodes::{Origin, bars_placement, fill_rects, runs};
-use crate::Ctx;
+use crate::{Ctx, Surface};
 use zpl_parser::command::Orientation;
 use zpl_state_manager::DrawInstruction;
 use zpl_symbols::matrix::{self, Matrix};
 
-pub(crate) fn render(ctx: &mut Ctx, instruction: &DrawInstruction) {
+pub(crate) fn render<S: Surface>(ctx: &mut Ctx<S>, instruction: &DrawInstruction) {
     match instruction {
         DrawInstruction::DrawDataMatrix {
             x, y, data, orientation, module_height, symbol_height, columns, rows, escape, rectangular, bottom,
@@ -38,7 +38,7 @@ pub(crate) fn render(ctx: &mut Ctx, instruction: &DrawInstruction) {
 
 /// Draws `m` with `module_w` x `module_h` dot modules, placed like the bars of a 1D symbol:
 /// with `bottom` (^FT) the origin is the unrotated symbol's bottom-left corner.
-fn draw(ctx: &mut Ctx, m: &Matrix, at: Origin, orientation: Orientation, module_w: u32, module_h: u32) {
+fn draw<S: Surface>(ctx: &mut Ctx<S>, m: &Matrix, at: Origin, orientation: Orientation, module_w: u32, module_h: u32) {
     let (w, h) = (m.width * module_w, m.height * module_h);
     let (mw, mh) = (module_w as f32, module_h as f32);
 
@@ -59,9 +59,7 @@ mod tests {
     use super::*;
 
     fn content_of(instruction: DrawInstruction) -> String {
-        let mut ctx = Ctx::new();
-        render(&mut ctx, &instruction);
-        String::from_utf8(ctx.content.finish().to_vec()).unwrap()
+        crate::record::ops(&[&instruction])
     }
 
     #[test]

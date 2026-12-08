@@ -87,7 +87,7 @@ let worker;
 let nextId = 1;
 let inflight = null; // id of the preview render running in the worker
 let dirty = false; // an edit arrived while `inflight` was running
-const requests = new Map(); // id -> resolve, for "pdf" and "units" requests
+const requests = new Map(); // id -> resolve, for "pdf", "svg" and "units" requests
 let draft = null; // the source with a dragged field moved; previewed instead of the editor's
 
 function startWorker() {
@@ -546,6 +546,14 @@ function download(blob, name) {
 document.getElementById("png").addEventListener("click", () => {
   const name = pageCount > 1 ? `label-${page + 1}.png` : "label.png";
   canvas.toBlob((blob) => blob && download(blob, name), "image/png");
+});
+
+document.getElementById("svg").addEventListener("click", async () => {
+  const shown = page;
+  const name = pageCount > 1 ? `label-${shown + 1}.svg` : "label.svg";
+  const result = await request("svg", { page: shown });
+  if (result.ok) download(new Blob([result.svg], { type: "image/svg+xml" }), name);
+  else showProblem(result);
 });
 
 document.getElementById("pdf").addEventListener("click", async () => {

@@ -2334,16 +2334,11 @@ dependencies = [
  "libc",
  "miniz_oxide",
  "pdf-writer",
- "png-renderer",
- "rustybuzz",
  "subsetter",
  "ttf-parser",
- "unicode-bidi",
- "unicode-bidi-mirroring",
- "unicode-script",
+ "vector-layout",
  "zpl-parser",
  "zpl-state-manager",
- "zpl-symbols",
 ]
 
 [[package]]
@@ -3492,6 +3487,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "svg-renderer"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "png",
+ "ttf-parser",
+ "vector-layout",
+ "zpl-parser",
+ "zpl-state-manager",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3924,6 +3931,22 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vector-layout"
+version = "0.1.0"
+dependencies = [
+ "png-renderer",
+ "rustybuzz",
+ "subsetter",
+ "ttf-parser",
+ "unicode-bidi",
+ "unicode-bidi-mirroring",
+ "unicode-script",
+ "zpl-parser",
+ "zpl-state-manager",
+ "zpl-symbols",
+]
 
 [[package]]
 name = "version_check"
@@ -4462,6 +4485,7 @@ version = "0.1.0"
 dependencies = [
  "pdf-renderer",
  "png-renderer",
+ "svg-renderer",
  "zpl-parser",
  "zpl-state-manager",
  "zpl-tokenizer",
@@ -4492,6 +4516,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "svg-renderer",
  "tokio",
  "tower",
  "tower-http",
@@ -4539,6 +4564,7 @@ version = "0.1.0"
 dependencies = [
  "pdf-renderer",
  "png-renderer",
+ "svg-renderer",
  "wasm-bindgen",
  "zpl-parser",
  "zpl-state-manager",

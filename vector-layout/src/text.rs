@@ -2,10 +2,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use crate::fonts::{FontKey, FontRegistry, ResName};
-use crate::{Ctx, FontId};
-use pdf_writer::types::{LineJoinStyle, TextRenderingMode};
-use pdf_writer::Str;
+use crate::fonts::{FontKey, Fonts};
+use crate::{Color, Ctx, FillRule, FontId, Glyph, GlyphRun, Glyphs, PlacedGlyph, Stroke, Surface};
 use ttf_parser::{Face, GlyphId};
 use zpl_parser::command::{BlockJustification, FieldDirection, FontName, Justification, Orientation, TextLayout};
 
@@ -105,7 +103,7 @@ struct Field {
     /// Distance from the top of a line to its baseline.
     ascent: f32,
     bitmap: Option<Bitmap>,
-    /// Line width (dots) for fill+stroke rendering that emboldens the glyphs; 0 = fill only.
+    /// Outline stroke width (dots) that emboldens the glyphs; 0 = fill only.
     stroke: f32,
     orientation: Orientation,
     anchor: TextAnchor,
@@ -148,7 +146,7 @@ fn cap_height(face: &Face) -> f32 {
         .map_or(0.7, |h| h / upem)
 }
 
-fn font_cap(fonts: &FontRegistry, key: FontKey) -> f32 {
+fn font_cap(fonts: &Fonts, key: FontKey) -> f32 {
     match key {
         FontKey::Builtin(id) => builtin_metrics(id).cap,
         FontKey::Custom(_) => cap_height(fonts.face(key)),
@@ -163,7 +161,7 @@ const FALLBACKS: [FontId; 2] = [FontId::Triumvirate, FontId::DejaVuSansBold];
 /// A character no font has prints as the primary's space (^PA default glyph off, the
 /// default) or its .notdef glyph (`notdef`).
 #[inline]
-fn resolve(fonts: &FontRegistry, primary: FontKey, ch: char, notdef: bool) -> (FontKey, u16, char) {
+fn resolve(fonts: &Fonts, primary: FontKey, ch: char, notdef: bool) -> (FontKey, u16, char) {
     if let Some(g) = fonts.face(primary).glyph_index(ch) {
         return (primary, g.0, ch);
     }
@@ -171,7 +169,7 @@ fn resolve(fonts: &FontRegistry, primary: FontKey, ch: char, notdef: bool) -> (F
 }
 
 #[cold]
-fn resolve_fallback(fonts: &FontRegistry, primary: FontKey, ch: char, notdef: bool) -> (FontKey, u16, char) {
+fn resolve_fallback(fonts: &Fonts, primary: FontKey, ch: char, notdef: bool) -> (FontKey, u16, char) {
     for id in FALLBACKS {
         let key = FontKey::Builtin(id);
         if key == primary {
@@ -187,7 +185,7 @@ fn resolve_fallback(fonts: &FontRegistry, primary: FontKey, ch: char, notdef: bo
     }
 }
 
-fn advance_em(fonts: &FontRegistry, key: FontKey, gid: u16) -> f32 {
+fn advance_em(fonts: &Fonts, key: FontKey, gid: u16) -> f32 {
     let face = fonts.face(key);
     face.glyph_hor_advance(GlyphId(gid)).unwrap_or(0) as f32 / face.units_per_em() as f32
 }
@@ -195,14 +193,14 @@ fn advance_em(fonts: &FontRegistry, key: FontKey, gid: u16) -> f32 {
 impl Field {
     /// Em size (x, y) of fallback font `key` in this field: cap heights matched to the
     /// field's font, condensed next to Triumvirate's narrow glyphs.
-    fn fallback_size(&self, fonts: &FontRegistry, key: FontKey) -> (f32, f32) {
+    fn fallback_size(&self, fonts: &Fonts, key: FontKey) -> (f32, f32) {
         let k = font_cap(fonts, self.font) / font_cap(fonts, key);
         let condense = if key == FontKey::Builtin(FontId::DejaVuSansBold) { FALLBACK_CONDENSE } else { 1.0 };
         (self.size_x * k * condense, self.size_y * k)
     }
 
     /// Advance of one character in dots, without the ^FP gap.
-    fn char_width(&self, fonts: &FontRegistry, ch: char) -> f32 {
+    fn char_width(&self, fonts: &Fonts, ch: char) -> f32 {
         if let Some(b) = self.bitmap {
             return b.pitch;
         }
@@ -212,7 +210,7 @@ impl Field {
     }
 
     /// Width in dots of `text` laid out on one line, including the ^FP gaps between characters.
-    fn measure(&self, fonts: &FontRegistry, text: &str) -> f32 {
+    fn measure(&self, fonts: &Fonts, text: &str) -> f32 {
         let mut n = 0usize;
         let adv: f32 = text
             .chars()
@@ -258,8 +256,8 @@ impl Field {
     }
 
     /// Runs `f` in the local frame given by `matrix`. Unrotated frames are passed as an
-    /// offset instead of a `cm` so plain text needs no extra graphics state.
-    fn in_frame(&self, ctx: &mut Ctx, matrix: [f32; 6], f: impl FnOnce(&mut Ctx, f32, f32)) {
+    /// offset instead of a transform so plain text needs no extra graphics state.
+    fn in_frame<S: Surface>(&self, ctx: &mut Ctx<S>, matrix: [f32; 6], f: impl FnOnce(&mut Ctx<S>, f32, f32)) {
         if matches!(self.orientation, Orientation::Normal) {
             f(ctx, matrix[4], matrix[5]);
         } else {
@@ -269,7 +267,7 @@ impl Field {
 
     /// Draws `text` with its first character's cell (or pen position) at `x` and its
     /// baseline at `baseline_y`, switching fonts for characters the field's font lacks.
-    fn show(&self, ctx: &mut Ctx, text: &str, x: f32, baseline_y: f32) {
+    fn show<S: Surface>(&self, ctx: &mut Ctx<S>, text: &str, x: f32, baseline_y: f32) {
         // OCR-B's wide Æ, æ, Œ and œ start at the cell's left edge rather than across it
         // (as png-renderer draws them): each such glyph is shown on its own, moved right.
         if let (Some(b), FontKey::Builtin(FontId::OcrB)) = (self.bitmap, self.font) {
@@ -293,50 +291,53 @@ impl Field {
     }
 
     /// [`Field::show`] without moving any glyph out of its cell's place.
-    fn show_runs(&self, ctx: &mut Ctx, text: &str, x: f32, baseline_y: f32) {
+    fn show_runs<S: Surface>(&self, ctx: &mut Ctx<S>, text: &str, x: f32, baseline_y: f32) {
         if text.is_empty() {
             return;
         }
         // Fast path: every glyph in the field's font, one text run.
-        let mut bytes = Vec::with_capacity(text.len() * 2);
-        if let Some(name) = ctx.fonts.use_text(self.font, text, &mut bytes) {
+        let face = ctx.fonts.face(self.font);
+        let mut glyphs = Vec::with_capacity(text.len());
+        let whole = text.char_indices().all(|(i, c)| {
+            face.glyph_index(c).map(|g| glyphs.push(Glyph { id: g.0, text: &text[i..i + c.len_utf8()] })).is_some()
+        });
+        if whole {
             let (offset, tc) = self.char_spacing(self.font, self.size_x);
-            begin(ctx, self.stroke);
-            put_run(ctx, name, &bytes, [self.size_x, self.size_y], tc, x + offset, baseline_y);
-            end(ctx, tc != 0.0, self.stroke);
+            ctx.surface.begin_text(self.text_stroke(ctx.ink));
+            let glyphs = Glyphs::Flow { x: x + offset, char_spacing: tc, glyphs: &glyphs };
+            ctx.surface.glyphs(&GlyphRun { font: self.font, face, size: [self.size_x, self.size_y], baseline: baseline_y, glyphs });
+            ctx.surface.end_text();
             return;
         }
-        let fonts = &ctx.fonts;
+        let fonts = &*ctx.fonts;
 
         // Mixed fonts: one run per stretch of characters resolved to the same font.
-        let resolved: Vec<(char, FontKey, u16)> = text
-            .chars()
-            .map(|c| {
-                let (key, gid, shown) = resolve(fonts, self.font, c, self.notdef);
-                (shown, key, gid)
-            })
-            .collect();
-        begin(ctx, self.stroke);
-        let mut any_tc = false;
+        glyphs.clear();
+        let mut keys = Vec::with_capacity(text.len());
+        for (i, c) in text.char_indices() {
+            let (key, id, shown) = resolve(fonts, self.font, c, self.notdef);
+            glyphs.push(Glyph { id, text: if shown == c { &text[i..i + c.len_utf8()] } else { " " } });
+            keys.push(key);
+        }
+        ctx.surface.begin_text(self.text_stroke(ctx.ink));
         let mut pen = x;
         let mut i = 0;
-        while i < resolved.len() {
-            let key = resolved[i].1;
+        while i < glyphs.len() {
+            let key = keys[i];
             let mut j = i + 1;
-            while j < resolved.len() && resolved[j].1 == key {
+            while j < glyphs.len() && keys[j] == key {
                 j += 1;
             }
-            let run = &resolved[i..j];
-            let fonts = &ctx.fonts;
+            let run = &glyphs[i..j];
             if let (Some(b), false) = (self.bitmap, key == self.font) {
                 // Proportional fallback glyphs inside fixed cells: each one centred in its
                 // cell, squeezed to fit it.
                 let (_, sy) = self.fallback_size(fonts, key);
-                for &(c, _, g) in run {
-                    let adv = advance_em(&ctx.fonts, key, g);
+                for g in run {
+                    let adv = advance_em(fonts, key, g.id);
                     let sx = if adv > 0.0 { (b.cell_w / adv).min(sy) } else { sy };
                     let left = pen + (b.cell_w - adv * sx) / 2.0;
-                    emit_run(ctx, key, std::iter::once((c, g)), [sx, sy], 0.0, left, baseline_y);
+                    emit_run(ctx.surface, fonts, key, std::slice::from_ref(g), [sx, sy], 0.0, left, baseline_y);
                     pen += b.pitch + self.gap;
                 }
                 i = j;
@@ -350,18 +351,22 @@ impl Field {
             };
             let width: f32 = match self.bitmap {
                 Some(b) => (b.pitch + self.gap) * run.len() as f32,
-                None => run.iter().map(|&(_, _, g)| advance_em(fonts, key, g) * size[0] + self.gap).sum(),
+                None => run.iter().map(|g| advance_em(fonts, key, g.id) * size[0] + self.gap).sum(),
             };
             let (offset, tc) = self.char_spacing(key, size[0]);
-            any_tc |= tc != 0.0;
-            emit_run(ctx, key, run.iter().map(|&(c, _, g)| (c, g)), size, tc, pen + offset, baseline_y);
+            emit_run(ctx.surface, fonts, key, run, size, tc, pen + offset, baseline_y);
             pen += width;
             i = j;
         }
-        end(ctx, any_tc, self.stroke);
+        ctx.surface.end_text();
     }
 
-    /// Pen offset from the cell's left edge and `Tc` (unscaled text space) for a run in
+    /// The emboldening stroke of this field's glyphs, if any.
+    fn text_stroke(&self, ink: Color) -> Option<Stroke> {
+        (self.stroke > 0.0).then_some(Stroke { width: self.stroke, color: ink })
+    }
+
+    /// Pen offset from the cell's left edge and character spacing (em) for a run in
     /// `key` (the field's font, or a fallback in a scalable field) at horizontal em size `size_x`.
     fn char_spacing(&self, key: FontKey, size_x: f32) -> (f32, f32) {
         match (self.bitmap, key) {
@@ -400,7 +405,8 @@ fn symbol_field(mut field: Field, symbol: char, height: u32, width: u32) -> Fiel
 /// Builds the layout of a DrawText field.
 #[allow(clippy::too_many_arguments)]
 fn field_for(
-    ctx: &mut Ctx,
+    fonts: &mut Fonts,
+    dpmm: u32,
     font: FontName,
     custom_font: Option<&std::sync::Arc<Vec<u8>>>,
     height: u32,
@@ -433,14 +439,14 @@ fn field_for(
     let em_height = if height == 0 { width } else { height };
 
     // Downloaded TrueType/OpenType font: scalable like font 0.
-    if let Some(key) = custom_font.and_then(|data| ctx.fonts.register_custom(data)) {
+    if let Some(key) = custom_font.and_then(|data| fonts.register_custom(data)) {
         let size_y = em_height.max(1) as f32;
         let size_x = if width == 0 { size_y } else { width as f32 };
-        let cap = cap_height(ctx.fonts.face(key));
+        let cap = cap_height(fonts.face(key));
         return scalable(key, cap, size_y, size_x);
     }
 
-    if let Some(cell) = bitmap_cell(font, ctx.dpmm) {
+    if let Some(cell) = bitmap_cell(font, dpmm) {
         let (mh, mw) = magnification(height, width, cell.height, cell.width);
         let id = bitmap_font(font);
         let m = builtin_metrics(id);
@@ -498,7 +504,7 @@ fn field_for(
     scalable(FontId::Triumvirate.into(), CAP_HEIGHT_EM, size_y, size_x)
 }
 
-pub(crate) fn render(ctx: &mut Ctx, instruction: &DrawInstruction) {
+pub(crate) fn render<S: Surface>(ctx: &mut Ctx<S>, instruction: &DrawInstruction) {
     let DrawInstruction::DrawText {
         x,
         y,
@@ -523,7 +529,8 @@ pub(crate) fn render(ctx: &mut Ctx, instruction: &DrawInstruction) {
     }
 
     let mut field = field_for(
-        ctx,
+        ctx.fonts,
+        ctx.dpmm,
         *font,
         custom_font.as_ref(),
         *height,
@@ -618,7 +625,7 @@ pub(crate) fn render(ctx: &mut Ctx, instruction: &DrawInstruction) {
                     }
                     _ => {
                         let features = shape::Features::new(layout);
-                        let line = shape::shape(&ctx.fonts, &field, text, 0..text.len(), info.as_ref(), &features);
+                        let line = shape::shape(ctx.fonts, &field, text, 0..text.len(), info.as_ref(), &features);
                         Shown::Shaped(line, reverse)
                     }
                 };
@@ -638,7 +645,7 @@ pub(crate) fn render(ctx: &mut Ctx, instruction: &DrawInstruction) {
             let reversed = Shown::Text(text.chars().rev().collect());
             let back = match orientation {
                 Orientation::Normal | Orientation::Rotated90 => {
-                    field.width_of(&ctx.fonts, &reversed) - (field.char_width(&ctx.fonts, 'M') - field.gap)
+                    field.width_of(ctx.fonts, &reversed) - (field.char_width(ctx.fonts, 'M') - field.gap)
                 }
                 Orientation::Rotated180 | Orientation::Rotated270 => 0.0,
             };
@@ -657,7 +664,7 @@ enum Shown<'a> {
 }
 
 impl Field {
-    fn width_of(&self, fonts: &FontRegistry, line: &Shown) -> f32 {
+    fn width_of(&self, fonts: &Fonts, line: &Shown) -> f32 {
         match line {
             Shown::Plain(s) => self.measure(fonts, s),
             Shown::Text(s) => self.measure(fonts, s),
@@ -665,7 +672,7 @@ impl Field {
         }
     }
 
-    fn show_line(&self, ctx: &mut Ctx, line: &Shown, x: f32, baseline_y: f32) {
+    fn show_line<S: Surface>(&self, ctx: &mut Ctx<S>, line: &Shown, x: f32, baseline_y: f32) {
         match line {
             Shown::Plain(s) => self.show(ctx, s, x, baseline_y),
             Shown::Text(s) => self.show(ctx, s, x, baseline_y),
@@ -676,8 +683,8 @@ impl Field {
 
 /// A single unblocked line: a box as wide as the text and one line high, placed by `frame`
 /// and moved `back` dots against the text direction.
-fn render_line(ctx: &mut Ctx, field: &Field, text: &Shown, back: f32) {
-    let advance = field.width_of(&ctx.fonts, text);
+fn render_line<S: Surface>(ctx: &mut Ctx<S>, field: &Field, text: &Shown, back: f32) {
+    let advance = field.width_of(ctx.fonts, text);
     let matrix = field.placed(advance, field.line_h);
     let baseline = match field.anchor {
         TextAnchor::Top => field.ascent,
@@ -688,10 +695,10 @@ fn render_line(ctx: &mut Ctx, field: &Field, text: &Shown, back: f32) {
 
 /// ^FPV: one character per line, top to bottom, each starting at the origin's x, the ^FP
 /// gap between the lines (docs/commands/zpl/FP.md; Labelary ignores the gap here).
-fn render_vertical(ctx: &mut Ctx, field: &Field, text: &str) {
+fn render_vertical<S: Surface>(ctx: &mut Ctx<S>, field: &Field, text: &str) {
     let step = field.line_h + field.gap;
     let count = text.chars().count();
-    let widest = text.chars().map(|c| field.char_width(&ctx.fonts, c)).fold(0.0, f32::max);
+    let widest = text.chars().map(|c| field.char_width(ctx.fonts, c)).fold(0.0, f32::max);
     let first = match field.anchor {
         TextAnchor::Top => field.ascent,
         TextAnchor::Baseline => -field.rise,
@@ -824,8 +831,8 @@ fn wrap(
 /// bidi each line is then reordered on its own (UBA rule L), with its paragraph's level.
 #[allow(clippy::too_many_arguments)]
 /// `pitch` is the ^TB line pitch in line heights (see `TEXT_BLOCK_PITCH`).
-fn render_block(
-    ctx: &mut Ctx, field: &Field, text: &str, block: &TextBlock, reverse: bool, mode: Mode, layout: &TextLayout,
+fn render_block<S: Surface>(
+    ctx: &mut Ctx<S>, field: &Field, text: &str, block: &TextBlock, reverse: bool, mode: Mode, layout: &TextLayout,
     pitch: f32,
 ) {
     let (clean, paragraphs) = split_paragraphs(text);
@@ -848,7 +855,7 @@ fn render_block(
 
     let mut lines = Vec::new();
     for (index, para) in paragraphs.iter().enumerate() {
-        let fonts = &ctx.fonts;
+        let fonts = &*ctx.fonts;
         if mode == Mode::Shaped {
             // Measure with the paragraph shaped as a whole: per-cluster advances.
             let p = &text[para.clone()];
@@ -899,12 +906,12 @@ fn render_block(
                 if mode == Mode::Bidi {
                     Shown::Text(shape::visual_string(info, p, range))
                 } else {
-                    Shown::Shaped(shape::shape(&ctx.fonts, field, p, range, info, &features), reverse)
+                    Shown::Shaped(shape::shape(ctx.fonts, field, p, range, info, &features), reverse)
                 }
             }
         })
         .collect();
-    let widths: Vec<f32> = shown.iter().map(|l| field.width_of(&ctx.fonts, l)).collect();
+    let widths: Vec<f32> = shown.iter().map(|l| field.width_of(ctx.fonts, l)).collect();
     let box_w = if block.width > 0 { width } else { widths.iter().copied().fold(0.0, f32::max) };
     let ascent = field.ascent;
     // ^FB: the block is as tall as its maximum number of lines, used or not (Labelary).
@@ -922,8 +929,9 @@ fn render_block(
             // ^TB: nothing below the block (with room for overhangs on the other sides).
             let top = oy + baseline_of(0) - ascent;
             let pad = field.line_h;
-            ctx.content.save_state();
-            ctx.content.rect(ox - pad, top - pad, box_w + 2.0 * pad, h as f32 + pad).clip_nonzero().end_path();
+            ctx.surface.save();
+            ctx.surface.rect(ox - pad, top - pad, box_w + 2.0 * pad, h as f32 + pad);
+            ctx.surface.clip(FillRule::NonZero);
         }
         let mut reversed = String::new();
         for (i, ((line, shown), &line_w)) in lines[..keep].iter().zip(&shown).zip(&widths).enumerate() {
@@ -974,45 +982,46 @@ fn render_block(
                     } else {
                         // Words drawn one by one with the slack spread over the spaces.
                         let extra = (room - line_w) / spaces as f32;
-                        let space = field.char_width(&ctx.fonts, ' ') + field.gap;
+                        let space = field.char_width(ctx.fonts, ' ') + field.gap;
                         let mut pen = left;
                         for (k, word) in s.split(' ').enumerate() {
                             if k > 0 {
                                 pen += space + extra + field.gap;
                             }
                             field.show(ctx, word, pen, baseline);
-                            pen += field.measure(&ctx.fonts, word);
+                            pen += field.measure(ctx.fonts, word);
                         }
                     }
                 }
             }
         }
         if block.clip_height.is_some() {
-            ctx.content.restore_state();
+            ctx.surface.restore();
         }
     });
 }
 
 impl Field {
-    /// Draws a shaped line with its left edge at `x` and baseline at `baseline_y`: one `Tm`
-    /// per stretch of glyphs in one font on one baseline offset, the shaped positions
-    /// expressed as `TJ` adjustments against the embedded advance widths. `extra` widens
-    /// every space cluster (justification); `reverse` prints the clusters in reverse order.
-    fn show_shaped(&self, ctx: &mut Ctx, line: &ShapedLine, x: f32, baseline_y: f32, extra: f32, reverse: bool) {
+    /// Draws a shaped line with its left edge at `x` and baseline at `baseline_y`: one run per
+    /// stretch of glyphs in one font at one size on one baseline offset, at the shaped
+    /// positions. `extra` widens every space cluster (justification); `reverse` prints the
+    /// clusters in reverse order.
+    fn show_shaped<S: Surface>(&self, ctx: &mut Ctx<S>, line: &ShapedLine, x: f32, baseline_y: f32, extra: f32, reverse: bool) {
         struct Placed {
             key: FontKey,
             size: [f32; 2],
-            code: u16,
+            id: u16,
             x: f32,
             y: f32,
-            /// Advance the PDF viewer applies after the glyph (its /W width), in dots.
-            width: f32,
+            /// Byte range of the glyph's text in `texts`.
+            text: Range<usize>,
         }
         if line.glyphs.is_empty() {
             return;
         }
         let clusters: Vec<Range<usize>> = if reverse { line.clusters().rev().collect() } else { line.clusters().collect() };
         let mut placed = Vec::with_capacity(line.glyphs.len());
+        let mut texts = String::new();
         let mut pen = x;
         for (k, cluster) in clusters.iter().enumerate() {
             if k > 0 {
@@ -1020,10 +1029,9 @@ impl Field {
             }
             for g in &line.glyphs[cluster.clone()] {
                 let mut buf = [0u8; 4];
-                let code = ctx.fonts.use_glyph(g.key, g.gid, line.text_of(g, &mut buf));
-                let face = ctx.fonts.face(g.key);
-                let w = face.glyph_hor_advance(GlyphId(g.gid)).unwrap_or(0) as f32 / face.units_per_em() as f32;
-                placed.push(Placed { key: g.key, size: g.size, code, x: pen + g.dx, y: baseline_y - g.dy, width: w * g.size[0] });
+                let start = texts.len();
+                texts.push_str(line.text_of(g, &mut buf));
+                placed.push(Placed { key: g.key, size: g.size, id: g.gid, x: pen + g.dx, y: baseline_y - g.dy, text: start..texts.len() });
                 pen += g.advance;
             }
             if line.glyphs[cluster.start].space {
@@ -1031,9 +1039,8 @@ impl Field {
             }
         }
 
-        begin(ctx, self.stroke);
-        let mut font = None;
-        let mut bytes = Vec::with_capacity(placed.len() * 2);
+        ctx.surface.begin_text(self.text_stroke(ctx.ink));
+        let mut run = Vec::with_capacity(placed.len());
         let mut i = 0;
         while i < placed.len() {
             let first = &placed[i];
@@ -1041,118 +1048,54 @@ impl Field {
             while j < placed.len() && placed[j].key == first.key && placed[j].size == first.size && placed[j].y == first.y {
                 j += 1;
             }
-            let content = &mut ctx.content;
-            if font != Some(first.key) {
-                content.set_font(ResName::of(first.key).name(), 1.0);
-                font = Some(first.key);
-            }
-            let [sx, sy] = first.size;
-            content.set_text_matrix([sx, 0.0, 0.0, -sy, first.x, first.y]);
-            let mut tj = content.show_positioned();
-            let mut items = tj.items();
-            bytes.clear();
-            for k in i..j {
-                if k > i {
-                    let prev = &placed[k - 1];
-                    // TJ numbers are thousandths of an em, positive = move left.
-                    let adjust = ((prev.x + prev.width - placed[k].x) / sx * 1000.0 * 100.0).round() / 100.0;
-                    if adjust.abs() >= 0.05 {
-                        items.show(Str(&bytes));
-                        bytes.clear();
-                        items.adjust(adjust);
-                    }
-                }
-                bytes.extend_from_slice(&placed[k].code.to_be_bytes());
-            }
-            items.show(Str(&bytes));
-            drop(items);
-            drop(tj);
+            run.clear();
+            run.extend(placed[i..j].iter().map(|p| PlacedGlyph { id: p.id, x: p.x, text: &texts[p.text.clone()] }));
+            let face = ctx.fonts.face(first.key);
+            ctx.surface.glyphs(&GlyphRun { font: first.key, face, size: first.size, baseline: first.y, glyphs: Glyphs::Placed(&run) });
             i = j;
         }
-        end(ctx, false, self.stroke);
+        ctx.surface.end_text();
     }
 }
 
-fn with_transform(ctx: &mut Ctx, matrix: [f32; 6], f: impl FnOnce(&mut Ctx)) {
-    ctx.content.save_state();
-    ctx.content.transform(matrix);
+fn with_transform<S: Surface>(ctx: &mut Ctx<S>, matrix: [f32; 6], f: impl FnOnce(&mut Ctx<S>)) {
+    ctx.surface.save();
+    ctx.surface.transform(matrix);
     f(ctx);
-    ctx.content.restore_state();
+    ctx.surface.restore();
 }
 
-
-/// Opens a text object; a non-zero `stroke` (line width in dots) fills and strokes the
-/// glyphs inside a saved graphics state.
-fn begin(ctx: &mut Ctx, stroke: f32) {
-    if stroke > 0.0 {
-        ctx.content
-            .save_state()
-            .set_line_width(stroke)
-            .set_line_join(LineJoinStyle::RoundJoin)
-            .set_stroke_gray(ctx.ink);
-    }
-    ctx.content.begin_text();
-    if stroke > 0.0 {
-        ctx.content.set_text_rendering_mode(TextRenderingMode::FillStroke);
-    }
-}
-
-/// Ends a text object; `reset_tc` restores zero character spacing, since text state
-/// outlives ET and later text expects none. A stroked object's state is restored instead.
-fn end(ctx: &mut Ctx, reset_tc: bool, stroke: f32) {
-    if reset_tc && stroke == 0.0 {
-        ctx.content.set_char_spacing(0.0);
-    }
-    ctx.content.end_text();
-    if stroke > 0.0 {
-        ctx.content.restore_state();
-    }
-}
-
-/// Shows `glyphs` (char, original GID) of `key` inside an open text object at em size
-/// `size` = [x, y] dots, pen at `x`, baseline at `baseline_y` (y-down user space), with
-/// `tc` character spacing in unscaled text space units (0 leaves the current Tc alone,
-/// which callers keep at 0 outside their runs).
-fn emit_run(
-    ctx: &mut Ctx,
+/// Shows `glyphs` of `key` inside an open text group at em size `size` = [x, y] dots, pen
+/// at `x`, baseline at `baseline_y`, with `tc` character spacing in em.
+#[allow(clippy::too_many_arguments)]
+fn emit_run<S: Surface>(
+    surface: &mut S,
+    fonts: &Fonts,
     key: FontKey,
-    glyphs: impl Iterator<Item = (char, u16)>,
+    glyphs: &[Glyph],
     size: [f32; 2],
     tc: f32,
     x: f32,
     baseline_y: f32,
 ) {
-    let mut bytes = Vec::with_capacity(32);
-    let name = ctx.fonts.use_glyph_ids(key, glyphs, &mut bytes);
-    put_run(ctx, name, &bytes, size, tc, x, baseline_y);
-}
-
-/// [`emit_run`] for already recorded glyph codes.
-fn put_run(ctx: &mut Ctx, name: ResName, bytes: &[u8], size: [f32; 2], tc: f32, x: f32, baseline_y: f32) {
-    let content = &mut ctx.content;
-    content.set_font(name.name(), 1.0);
-    if tc != 0.0 {
-        content.set_char_spacing(tc);
-    }
-    content
-        // Negative d flips glyphs upright in the y-down user space.
-        .set_text_matrix([size[0], 0.0, 0.0, -size[1], x, baseline_y])
-        .show(Str(bytes));
+    let glyphs = Glyphs::Flow { x, char_spacing: tc, glyphs };
+    surface.glyphs(&GlyphRun { font: key, face: fonts.face(key), size, baseline: baseline_y, glyphs });
 }
 
 /// Shared text primitive (used by barcodes for interpretation lines).
 ///
-/// Draws `text` in `font` as a real PDF text object. Coordinates are in dots in the
-/// current (y-down) user space: `x` is the left edge of the first glyph and `baseline_y`
-/// the baseline. `size_x`/`size_y` are the em size in dots horizontally/vertically.
-/// Callers wanting rotation wrap the call in `save_state` / `transform` / `restore_state`.
-pub(crate) fn show_text(ctx: &mut Ctx, font: FontId, text: &str, x: f32, baseline_y: f32, size_x: f32, size_y: f32) {
+/// Draws `text` in `font` as one glyph run. Coordinates are in dots in the current (y-down)
+/// user space: `x` is the left edge of the first glyph and `baseline_y` the baseline.
+/// `size_x`/`size_y` are the em size in dots horizontally/vertically. Callers wanting
+/// rotation wrap the call in `save` / `transform` / `restore`.
+pub(crate) fn show_text<S: Surface>(ctx: &mut Ctx<S>, font: FontId, text: &str, x: f32, baseline_y: f32, size_x: f32, size_y: f32) {
     if text.is_empty() {
         return;
     }
-    begin(ctx, 0.0);
-    emit_run(ctx, font.into(), text.chars().map(|c| (c, font.glyph(c))), [size_x, size_y], 0.0, x, baseline_y);
-    end(ctx, false, 0.0);
+    let glyphs: Vec<Glyph> = text.char_indices().map(|(i, c)| Glyph { id: font.glyph(c), text: &text[i..i + c.len_utf8()] }).collect();
+    ctx.surface.begin_text(None);
+    emit_run(ctx.surface, ctx.fonts, font.into(), &glyphs, [size_x, size_y], 0.0, x, baseline_y);
+    ctx.surface.end_text();
 }
 
 /// Font metrics in em units (1.0 = one em), for layout by callers.
@@ -1189,7 +1132,7 @@ pub(crate) fn glyph_height(font: FontId, ch: char) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PdfRenderer;
+    use crate::record::ops;
     use zpl_parser::command::{FontName, TextLayout};
 
     fn draw(text: &str, orientation: Orientation, justification: Justification) -> DrawInstruction {
@@ -1251,14 +1194,12 @@ mod tests {
         TextBlock { width, max_lines, line_spacing: 0, justification, hanging_indent: 0, clip_height: None }
     }
 
-    /// Renders one instruction and returns the raw (uncompressed) content stream.
+    /// The surface calls drawing one instruction.
     fn content(ins: &DrawInstruction) -> String {
-        let mut ctx = Ctx::new();
-        render(&mut ctx, ins);
-        String::from_utf8_lossy(&ctx.content.finish()).into_owned()
+        ops(&[ins])
     }
 
-    /// Every `Tm` operand list in the content stream, as [a b c d e f].
+    /// Every glyph run's text matrix, as [a b c d e f].
     fn text_matrices(content: &str) -> Vec<[f32; 6]> {
         let tokens: Vec<&str> = content.split_whitespace().collect();
         tokens
@@ -1427,7 +1368,7 @@ mod tests {
         assert!(approx(tm[0][5], 30.0) && approx(tm[1][5], 70.0), "{tm:?}");
     }
 
-    /// Operands of every `cm` operator, as [a b c d e f].
+    /// Every transform, as [a b c d e f].
     fn cm_matrices(content: &str) -> Vec<[f32; 6]> {
         let tokens: Vec<&str> = content.split_whitespace().collect();
         let at = |i: usize| -> [f32; 6] { std::array::from_fn(|k| tokens[i - 6 + k].parse().unwrap()) };
@@ -1477,73 +1418,23 @@ mod tests {
     #[test]
     fn char_gap_sets_character_spacing() {
         let c = content(&field("ABC", |o| o.char_gap = 8));
-        // 8 dots at a 40-dot em is 0.2 text-space units; reset afterwards.
+        // 8 dots at a 40-dot em is 0.2 em.
         assert!(c.contains("0.2 Tc"), "{c}");
-        assert!(c.contains("0 Tc"), "{c}");
         let none = content(&field("ABC", |_| {}));
         assert!(!none.contains("Tc"));
     }
 
     #[test]
     fn reverse_direction_draws_characters_backwards() {
-        // Glyph ids are assigned in first-use order, so render after a plain "AB" each time.
-        let pair = |second: DrawInstruction| {
-            let mut ctx = Ctx::new();
-            render(&mut ctx, &field("AB", |_| {}));
-            render(&mut ctx, &second);
-            ctx.content.finish().to_vec()
+        let glyphs = |ins: DrawInstruction| {
+            content(&ins).lines().filter(|l| l.ends_with("Tj")).map(str::to_owned).collect::<Vec<_>>()
         };
-        let reversed = pair(field("AB", |o| o.direction = FieldDirection::Reverse));
-        let ba = pair(field("BA", |_| {}));
-        let glyphs = |c: &[u8]| {
-            String::from_utf8_lossy(c).lines().filter(|l| l.ends_with("Tj")).map(str::to_owned).collect::<Vec<_>>()
-        };
-        assert_eq!(glyphs(&reversed), glyphs(&ba));
-        assert_ne!(glyphs(&reversed), glyphs(&pair(field("AB", |_| {}))));
+        let reversed = glyphs(field("AB", |o| o.direction = FieldDirection::Reverse));
+        assert_eq!(reversed, glyphs(field("BA", |_| {})));
+        assert_ne!(reversed, glyphs(field("AB", |_| {})));
         // The line ends an 'M' after the origin; the rest runs back from there.
         let tm = text_matrices(&content(&field("AB", |o| o.direction = FieldDirection::Reverse)));
         assert!(approx(tm[0][4], 50.0 - (em("BA") - em("M"))), "{tm:?}");
-    }
-
-    fn contains(hay: &[u8], needle: &[u8]) -> bool {
-        hay.windows(needle.len()).any(|w| w == needle)
-    }
-
-    #[test]
-    fn draw_text_embeds_type0_font_with_tounicode() {
-        let pdf = PdfRenderer::new(400, 300).render(&[draw("Hello 123", Orientation::Normal, Justification::Left)]);
-        assert!(pdf.starts_with(b"%PDF"));
-        assert!(contains(&pdf, b"/Type0"));
-        assert!(contains(&pdf, b"/ToUnicode"));
-        assert!(contains(&pdf, b"/Identity-H"));
-        assert!(contains(&pdf, b"/F0"));
-    }
-
-    #[test]
-    fn truetype_font_uses_fontfile2_and_identity_gid_map() {
-        let mut registry = crate::fonts::FontRegistry::default();
-        let (name, gids) = registry.use_glyphs(FontId::DejaVuMono, "0123");
-        assert_eq!(name.0, b"F1");
-        assert!(gids.iter().all(|&g| g != 0));
-        let mut pdf = pdf_writer::Pdf::new();
-        let mut alloc = pdf_writer::Ref::new(1);
-        let (programs, ()) = registry.build_programs(true, || ());
-        let refs = registry.write(&mut pdf, &mut alloc, programs);
-        assert_eq!(refs.len(), 1);
-        let bytes = pdf.finish();
-        assert!(contains(&bytes, b"/CIDFontType2"));
-        assert!(contains(&bytes, b"/FontFile2"));
-        assert!(contains(&bytes, b"/CIDToGIDMap /Identity"));
-    }
-
-    #[test]
-    fn all_orientations_render() {
-        for o in [Orientation::Normal, Orientation::Rotated90, Orientation::Rotated180, Orientation::Rotated270] {
-            for j in [Justification::Left, Justification::Right, Justification::Auto] {
-                let pdf = PdfRenderer::new(400, 300).render(&[draw("AB", o, j)]);
-                assert!(contains(&pdf, b"/Type0"));
-            }
-        }
     }
 
     #[test]
@@ -1614,7 +1505,7 @@ mod tests {
         // ^CFA,30: magnification 3 -> 27 x 15 cells, 18-dot pitch, baseline 21 dots down.
         let ins = with_font("Ab1", FontName::FontA, 30, 0);
         let c = content(&ins);
-        assert!(c.contains("/F1 1 Tf") && c.contains("2 Tr"), "{c}");
+        assert!(c.contains("/F1 1 Tf") && c.contains(" stroke"), "{c}");
         let tm = text_matrices(&c);
         assert_eq!(tm.len(), 1);
         let m = builtin_metrics(FontId::DejaVuMono);
@@ -1626,9 +1517,9 @@ mod tests {
         // Every character advances exactly one pitch.
         let tc = char_spacings(&c)[0];
         assert!(approx((m.advance_m + tc) * tm[0][0], 18.0), "{tc}");
-        let mut ctx = Ctx::new();
-        let field = field_for(&mut ctx, FontName::FontA, None, 30, 0, 0.0, 0.0, 0.0, Orientation::Normal, TextAnchor::Top, ' ');
-        assert!(approx(field.measure(&ctx.fonts, "Ab1"), 54.0));
+        let mut fonts = Fonts::default();
+        let field = field_for(&mut fonts, 8, FontName::FontA, None, 30, 0, 0.0, 0.0, 0.0, Orientation::Normal, TextAnchor::Top, ' ');
+        assert!(approx(field.measure(&fonts, "Ab1"), 54.0));
         assert!(approx(field.line_h, 27.0) && approx(field.ascent, 21.0));
     }
 
@@ -1645,18 +1536,12 @@ mod tests {
         let tc = char_spacings(&c)[0];
         assert!(approx((m.advance_m + tc) * tm[0][0], 15.0), "{c}");
         assert!(approx(tm[0][5], 60.0 + 14.0));
-        // Text state is restored with the graphics state around the stroked text.
-        assert!(c.trim_end().ends_with("ET\nQ"), "{c}");
     }
 
     #[test]
     fn uppercase_only_bitmap_fonts_capitalise() {
-        // Glyph codes are assigned in first-use order: render both into one context.
         let shown = |font: FontName| {
-            let mut ctx = Ctx::new();
-            render(&mut ctx, &with_font("ABC", font, 0, 0));
-            render(&mut ctx, &with_font("abc", font, 0, 0));
-            let c = String::from_utf8_lossy(&ctx.content.finish()).into_owned();
+            let c = ops(&[&with_font("ABC", font, 0, 0), &with_font("abc", font, 0, 0)]);
             let tj: Vec<String> = c.lines().filter(|l| l.ends_with("Tj")).map(str::to_owned).collect();
             tj[0] == tj[1]
         };
@@ -1681,7 +1566,7 @@ mod tests {
         let tm = text_matrices(&c);
         assert_eq!(tm.len(), 3, "{c}");
         // Each run starts where the previous one ended, measured with its own font.
-        let fonts = FontRegistry::default();
+        let fonts = Fonts::default();
         let a = char_advance(FontId::Triumvirate, 'A') * 40.0;
         assert!(approx(tm[1][4], 50.0 + a), "{tm:?}");
         let field = Field {
@@ -1704,8 +1589,6 @@ mod tests {
         let zhe = field.char_width(&fonts, 'Ж');
         assert!(approx(tm[2][4], 50.0 + a + zhe), "{tm:?}");
         assert!(approx(field.measure(&fonts, "AЖB"), a + zhe + char_advance(FontId::Triumvirate, 'B') * 40.0));
-        let pdf = PdfRenderer::new(400, 300).render(&[draw("AЖB", Orientation::Normal, Justification::Left)]);
-        assert!(contains(&pdf, b"DejaVuSans-Bold"));
     }
 
     #[test]
@@ -1731,7 +1614,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_truetype_font_is_embedded_and_subset() {
+    fn custom_truetype_font_is_scalable() {
         let ins = with_custom(draw("Hello", Orientation::Normal, Justification::Left), FontId::DejaVuMono.data().to_vec());
         let c = content(&ins);
         assert!(c.contains("/C0 1 Tf"), "{c}");
@@ -1739,28 +1622,8 @@ mod tests {
         // Em size = height; top of the caps on the origin.
         let cap = cap_height(FontId::DejaVuMono.face());
         assert!(approx(tm[0][0], 40.0) && approx(tm[0][5], 60.0 + cap * 40.0), "{tm:?}");
-        let pdf = PdfRenderer::new(400, 300).render(&[ins.clone(), ins]);
-        assert!(contains(&pdf, b"/FontFile2") && contains(&pdf, b"/CIDFontType2"));
-        assert!(contains(&pdf, b"+DejaVuSansMono"));
-        // Subset: far smaller than the 340 KB font.
-        assert!(pdf.len() < 30_000, "{}", pdf.len());
-    }
-
-    #[test]
-    fn custom_cff_font_uses_fontfile3() {
-        let ins = with_custom(draw("Hello", Orientation::Normal, Justification::Left), FontId::Triumvirate.data().to_vec());
-        assert!(content(&ins).contains("/C0 1 Tf"));
-        let pdf = PdfRenderer::new(400, 300).render(&[ins]);
-        assert!(contains(&pdf, b"/FontFile3") && contains(&pdf, b"/CIDFontType0C"));
-    }
-
-    #[test]
-    fn same_custom_font_is_registered_once() {
-        let data = std::sync::Arc::new(FontId::DejaVuMono.data().to_vec());
-        let mut fonts = FontRegistry::default();
-        let a = fonts.register_custom(&data);
-        let b = fonts.register_custom(&std::sync::Arc::new(data.to_vec()));
-        assert!(a.is_some() && a == b);
+        let cff = with_custom(draw("Hello", Orientation::Normal, Justification::Left), FontId::Triumvirate.data().to_vec());
+        assert!(content(&cff).contains("/C0 1 Tf"));
     }
 
     #[test]
@@ -1768,8 +1631,6 @@ mod tests {
         let ins = with_custom(draw("Hello", Orientation::Normal, Justification::Left), b"not a font".to_vec());
         let c = content(&ins);
         assert!(c.contains("/F0 1 Tf") && !c.contains("/C0"), "{c}");
-        let pdf = PdfRenderer::new(400, 300).render(&[ins]);
-        assert!(contains(&pdf, b"ZplSansCn"));
     }
 
     // ^PA advanced text layout.
@@ -1786,37 +1647,22 @@ mod tests {
     }
 
     /// A Font0 field (40 dots) as `render` builds it, with ^PA default glyph `notdef`.
-    fn font0_field(ctx: &mut Ctx, notdef: bool) -> Field {
-        let mut f = field_for(ctx, FontName::Font0, None, 40, 0, 0.0, 0.0, 0.0, Orientation::Normal, TextAnchor::Top, ' ');
+    fn font0_field(fonts: &mut Fonts, notdef: bool) -> Field {
+        let mut f = field_for(fonts, 8, FontName::Font0, None, 40, 0, 0.0, 0.0, 0.0, Orientation::Normal, TextAnchor::Top, ' ');
         f.notdef = notdef;
         f
     }
 
     fn shaped(text: &str, l: TextLayout) -> ShapedLine {
-        let mut ctx = Ctx::new();
-        let field = font0_field(&mut ctx, l.default_glyph);
+        let mut fonts = Fonts::default();
+        let field = font0_field(&mut fonts, l.default_glyph);
         let info = shape::bidi_info(&l, text);
-        shape::shape(&ctx.fonts, &field, text, 0..text.len(), info.as_ref(), &shape::Features::new(&l))
+        shape::shape(&fonts, &field, text, 0..text.len(), info.as_ref(), &shape::Features::new(&l))
     }
 
     /// Glyph IDs a font maps `text` to through its cmap, one per character.
     fn cmap_gids(font: FontId, text: &str) -> Vec<u16> {
         text.chars().map(|c| font.glyph(c)).collect()
-    }
-
-    /// Every FlateDecode stream of `pdf`, inflated.
-    fn streams(pdf: &[u8]) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut rest = pdf;
-        while let Some(i) = rest.windows(7).position(|w| w == b"stream\n") {
-            let body = &rest[i + 7..];
-            let end = body.windows(10).position(|w| w == b"\nendstream").unwrap_or(body.len());
-            if let Ok(data) = miniz_oxide::inflate::decompress_to_vec_zlib(&body[..end]) {
-                out.push(String::from_utf8_lossy(&data).into_owned());
-            }
-            rest = &body[(end + 10).min(body.len())..];
-        }
-        out
     }
 
     #[test]
@@ -1840,14 +1686,7 @@ mod tests {
         assert_eq!(hebrew, cmap_gids(FontId::DejaVuSansBold, "םולש"));
 
         // Through the renderer: one bidi-only field draws the reordered text.
-        let pair = |a: DrawInstruction, b: DrawInstruction| {
-            let render_one = |ins: &DrawInstruction| {
-                let mut ctx = Ctx::new();
-                render(&mut ctx, ins);
-                ctx.content.finish().to_vec()
-            };
-            render_one(&a) == render_one(&b)
-        };
+        let pair = |a: DrawInstruction, b: DrawInstruction| content(&a) == content(&b);
         let plain = draw("123 םולש", Orientation::Normal, Justification::Left);
         assert!(pair(with_layout(draw("שלום 123", Orientation::Normal, Justification::Left), l), plain));
     }
@@ -1865,9 +1704,9 @@ mod tests {
             assert_ne!(shaped, iso, "{gids:?} vs cmap {isolated:?}");
         }
         // Without shaping (bidi only) the letters keep their isolated cmap glyphs.
-        let mut ctx = Ctx::new();
-        let field = font0_field(&mut ctx, false);
-        assert!(text.chars().all(|c| resolve(&ctx.fonts, field.font, c, false).1 == FontId::DejaVuSansBold.glyph(c)));
+        let mut fonts = Fonts::default();
+        let field = font0_field(&mut fonts, false);
+        assert!(text.chars().all(|c| resolve(&fonts, field.font, c, false).1 == FontId::DejaVuSansBold.glyph(c)));
         // Lam-alef is a required ligature even without OpenType features.
         assert_eq!(shaped("لا", layout(false, true, true, false)).glyphs.len(), 1);
         // Without bidi the run is still shaped right to left (same forms), but kept in
@@ -1890,37 +1729,21 @@ mod tests {
         let gids: Vec<u16> = off.glyphs.iter().map(|g| g.gid).collect();
         assert_eq!(gids, cmap_gids(FontId::Triumvirate, "sofia"));
         // Shaping without kerning keeps the classic advances.
-        let mut ctx = Ctx::new();
-        let field = font0_field(&mut ctx, false);
-        assert!(approx(off.width, field.measure(&ctx.fonts, "sofia")));
+        let mut fonts = Fonts::default();
+        let field = font0_field(&mut fonts, false);
+        assert!(approx(off.width, field.measure(&fonts, "sofia")));
     }
 
     #[test]
-    fn tounicode_maps_shaped_glyphs_to_source_text() {
-        let pdf = PdfRenderer::new(600, 300).render(&[
-            with_layout(draw("office", Orientation::Normal, Justification::Left), layout(false, true, true, true)),
-            with_layout(draw("بيت", Orientation::Normal, Justification::Left), layout(false, true, true, true)),
-        ]);
-        let cmaps: String = streams(&pdf).into_iter().filter(|s| s.contains("beginbfchar") || s.contains("beginbfrange")).collect();
-        let cmaps = cmaps.to_uppercase();
-        // The "ffi" or "fi" ligature maps back to its characters.
-        assert!(cmaps.contains("<00660069>") || cmaps.contains("<006600660069>"), "{cmaps}");
-        // Arabic contextual forms map to the base letters.
-        for c in ["<0628>", "<064A>", "<062A>"] {
-            assert!(cmaps.contains(c), "{c} missing in {cmaps}");
-        }
-        // Shaped glyphs are drawn with TJ.
+    fn shaped_glyphs_are_placed() {
+        // Shaped glyphs are placed one by one.
         let c = content(&with_layout(draw("بيت office", Orientation::Normal, Justification::Left), layout(false, true, true, true)));
         assert!(c.contains("TJ"), "{c}");
     }
 
     #[test]
     fn layout_off_is_unchanged() {
-        let render_one = |ins: &DrawInstruction| {
-            let mut ctx = Ctx::new();
-            render(&mut ctx, ins);
-            ctx.content.finish().to_vec()
-        };
+        let render_one = content;
         for text in ["Hello 123", "AЖB", "שלום مرحبا"] {
             let plain = draw(text, Orientation::Normal, Justification::Left);
             // Bidi on without right-to-left text is the classic path too.
@@ -1942,13 +1765,13 @@ mod tests {
     fn default_glyph_prints_notdef_else_space() {
         let missing = '\u{10FFFD}';
         assert!(FALLBACKS.iter().all(|f| f.face().glyph_index(missing).is_none()));
-        let mut ctx = Ctx::new();
+        let mut fonts = Fonts::default();
         let space = FontId::Triumvirate.glyph(' ');
         let primary = FontKey::Builtin(FontId::Triumvirate);
-        assert_eq!(resolve(&ctx.fonts, primary, missing, false), (primary, space, ' '));
-        assert_eq!(resolve(&ctx.fonts, primary, missing, true), (primary, 0, missing));
-        let field = font0_field(&mut ctx, false);
-        assert!(approx(field.char_width(&ctx.fonts, missing), field.char_width(&ctx.fonts, ' ')));
+        assert_eq!(resolve(&fonts, primary, missing, false), (primary, space, ' '));
+        assert_eq!(resolve(&fonts, primary, missing, true), (primary, 0, missing));
+        let field = font0_field(&mut fonts, false);
+        assert!(approx(field.char_width(&fonts, missing), field.char_width(&fonts, ' ')));
         // Shaped path: same rule.
         let text = "A\u{10FFFD}B";
         assert_eq!(shaped(text, layout(false, false, true, false)).glyphs[1].gid, space);
@@ -1967,36 +1790,5 @@ mod tests {
         assert!(rows.iter().any(|&y| approx(y, 90.0)) && rows.iter().any(|&y| approx(y, 130.0)), "{tm:?}");
         let first_x = tm.iter().filter(|m| approx(m[5], 90.0)).map(|m| m[4]).fold(f32::MAX, f32::min);
         assert!(approx(first_x, 50.0 + (one as u32 + 5) as f32 - one), "{tm:?} {one}");
-    }
-
-    #[test]
-    fn writes_sample_pdf_when_requested() {
-        if let Ok(path) = std::env::var("PDF_TEXT_SAMPLE") {
-            let ins: Vec<_> = [
-                (Orientation::Normal, 20, 20),
-                (Orientation::Rotated90, 300, 20),
-                (Orientation::Rotated180, 20, 200),
-                (Orientation::Rotated270, 300, 380),
-            ]
-            .into_iter()
-            .map(|(o, x, y)| DrawInstruction::DrawText {
-                x,
-                y,
-                text: "Hello World".into(),
-                font: FontName::Font0,
-                height: 40,
-                width: 0,
-                orientation: o,
-                justification: Justification::Left,
-                anchor: TextAnchor::Top,
-                block: None,
-                direction: FieldDirection::Horizontal,
-                char_gap: 0,
-                custom_font: None,
-                layout: Default::default(),
-            })
-            .collect();
-            std::fs::write(&path, PdfRenderer::new(406, 406).render(&ins)).unwrap();
-        }
     }
 }

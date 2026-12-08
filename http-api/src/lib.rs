@@ -1,11 +1,12 @@
-//! HTTP API for rendering ZPL labels to PDF or PNG.
+//! HTTP API for rendering ZPL labels to PDF, PNG or SVG.
 //!
-//! - `POST /render?format=pdf|png` with the raw ZPL as the request body. `format` defaults
-//!   to `pdf`. Responds with the rendered file (`application/pdf` or `image/png`). Every
-//!   label (^XA...^XZ, times its ^PQ copies) is a page: a PDF holds them all, a PNG shows
-//!   page `?page=N` (1-based, default 1). The `X-Page-Count` header gives the page count.
-//!   `?dpmm=6|8|12|24` sets the printer resolution in dots per millimetre (default 8): it
-//!   sizes ^MU units, the default 4 x 6 inch label, the PDF page and the PNG in dots.
+//! - `POST /render?format=pdf|png|svg` with the raw ZPL as the request body. `format`
+//!   defaults to `pdf`. Responds with the rendered file (`application/pdf`, `image/png` or
+//!   `image/svg+xml`). Every label (^XA...^XZ, times its ^PQ copies) is a page: a PDF holds
+//!   them all, a PNG or SVG shows page `?page=N` (1-based, default 1). The `X-Page-Count`
+//!   header gives the page count. `?dpmm=6|8|12|24` sets the printer resolution in dots per
+//!   millimetre (default 8): it sizes ^MU units, the default 4 x 6 inch label, the PDF page,
+//!   and the PNG and the SVG viewBox in dots.
 //! - The same endpoint takes several ZPL files as `multipart/form-data`:
 //!   `curl -F file=@a.zpl -F file=@b.zpl 'https://…/render?format=pdf'`. Every part with a
 //!   filename, or named `file`, `files` or `zpl`, is a ZPL file; other fields are ignored.
@@ -63,6 +64,7 @@ use axum::{Extension, Router};
 use billing::Billing;
 use pdf_renderer::PdfRenderer;
 use png_renderer::PngRenderer;
+use svg_renderer::SvgRenderer;
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::map_request_body::MapRequestBodyLayer;
 use tower_http::services::ServeDir;
@@ -127,6 +129,7 @@ pub fn router_with_admission(dir: &Path, billing: Option<Arc<Billing>>, admissio
 pub enum Format {
     Pdf,
     Png,
+    Svg,
 }
 
 impl Format {
@@ -134,6 +137,15 @@ impl Format {
         match self {
             Format::Pdf => "application/pdf",
             Format::Png => "image/png",
+            Format::Svg => "image/svg+xml",
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Format::Pdf => "pdf",
+            Format::Png => "png",
+            Format::Svg => "svg",
         }
     }
 }
@@ -141,7 +153,7 @@ impl Format {
 /// A rendered label plus the duration of each rendering stage.
 pub struct Rendered {
     pub bytes: Vec<u8>,
-    /// Labels in the input; a PDF holds all of them, a PNG one.
+    /// Labels in the input; a PDF holds all of them, a PNG or SVG one.
     pub page_count: usize,
     /// Pages from each input file, in order (one entry for a single label).
     pub file_page_counts: Vec<usize>,
@@ -153,12 +165,12 @@ pub enum RenderError {
     /// `file` names the uploaded file the error is in, if there were several.
     Parse { file: Option<String>, message: String },
     Encode(String),
-    /// The requested PNG page (1-based) does not exist.
+    /// The requested PNG or SVG page (1-based) does not exist.
     NoSuchPage { page: usize, page_count: usize },
 }
 
 /// Parses, lays out and renders `zpl` for a `dpmm` dots/mm printer, timing each stage.
-/// Synchronous and CPU-bound. A PDF holds every page; a PNG shows `page` (1-based).
+/// Synchronous and CPU-bound. A PDF holds every page; a PNG or SVG shows `page` (1-based).
 pub fn render_label(zpl: &str, format: Format, page: usize, dpmm: u32) -> Result<Rendered, RenderError> {
     render_documents(&[(None, zpl)], format, page, dpmm, None)
 }
@@ -239,6 +251,14 @@ fn render_documents(
             mark("encode");
             bytes
         }
+        Format::Svg => {
+            let Some(page) = page.checked_sub(1).and_then(|i| pages.get(i)) else {
+                return Err(RenderError::NoSuchPage { page, page_count });
+            };
+            let svg = SvgRenderer::for_page(&page.setup).render(&page.instructions);
+            mark("render");
+            svg.into_bytes()
+        }
     };
 
     Ok(Rendered { bytes, page_count, file_page_counts, timings })
@@ -250,7 +270,7 @@ pub fn warm_up() {
     const LABEL: &str = "^XA^FO50,50^A0N,40,40^FDwarm up^FS\
                          ^FO50,120^BCN,60,Y,N,N^FD12345^FS\
                          ^FO50,250^BQN,2,4^FDQA,warm up^FS^XZ";
-    for format in [Format::Pdf, Format::Png] {
+    for format in [Format::Pdf, Format::Png, Format::Svg] {
         let _ = render_label(LABEL, format, 1, DEFAULT_DPMM);
     }
 }
@@ -389,7 +409,8 @@ async fn render(
     let format = match params.get("format").map(String::as_str) {
         None | Some("pdf") => Format::Pdf,
         Some("png") => Format::Png,
-        Some(other) => return error(StatusCode::BAD_REQUEST, format!("unsupported format {other:?}; use pdf or png")),
+        Some("svg") => Format::Svg,
+        Some(other) => return error(StatusCode::BAD_REQUEST, format!("unsupported format {other:?}; use pdf, png or svg")),
     };
     let page = match params.get("page").map(|p| p.parse::<usize>()) {
         None => 1,
@@ -490,12 +511,12 @@ async fn render(
     response.headers_mut().insert("x-page-count", HeaderValue::from(rendered.page_count));
     response.headers_mut().extend(limit_headers);
     if let (Some(billing), Some(caller)) = (&billing, &caller) {
-        // A PNG response is one page, whatever the input holds.
-        let (labels, kind) = match format {
-            Format::Pdf => (rendered.page_count, "pdf"),
-            Format::Png => (1, "png"),
+        // A PNG or SVG response is one page, whatever the input holds.
+        let labels = match format {
+            Format::Pdf => rendered.page_count,
+            Format::Png | Format::Svg => 1,
         };
-        let billed = billing.record(caller, labels, kind, fingerprint.as_ref());
+        let billed = billing.record(caller, labels, format.name(), fingerprint.as_ref());
         response.headers_mut().insert("x-labels-billed", HeaderValue::from(billed));
     }
     if multipart {
@@ -647,6 +668,10 @@ mod tests {
             send(&billing, "/render?format=png", Some(LIVE), &[]).await;
             let pngs = one_message(&usage);
             assert_eq!((pngs.format, pngs.labels, pngs.requests, pngs.idempotent.len()), ("png", 2, 2, 0));
+            let svg = send(&billing, "/render?format=svg", Some(LIVE), &[]).await;
+            assert_eq!(svg.headers()["x-labels-billed"], "1");
+            let svgs = one_message(&usage);
+            assert_eq!((svgs.format, svgs.labels, svgs.requests), ("svg", 1, 1));
         }
 
         #[tokio::test]
@@ -662,6 +687,11 @@ mod tests {
                 image.pixels().filter(|p| p.0[0] < 128).count()
             };
             assert!(ink(&test) > ink(&live) + 1000, "watermark adds ink");
+            let test = send(&billing, "/render?format=svg", Some(TEST), &[]).await;
+            assert_eq!(test.headers()["x-labels-billed"], "0");
+            let live = send(&billing, "/render?format=svg", Some(LIVE), &[]).await;
+            let (test, live) = (text(test).await, text(live).await);
+            assert!(test.matches("<path").count() > live.matches("<path").count(), "watermark adds paths");
         }
 
         #[tokio::test]
@@ -688,6 +718,7 @@ mod tests {
             assert_eq!(base, Input::Label("^XA^FDa^FS^XZ".into()).fingerprint(Format::Pdf, 1, 8));
             assert_ne!(base, Input::Label("^XA^FDb^FS^XZ".into()).fingerprint(Format::Pdf, 1, 8));
             assert_ne!(base, label.fingerprint(Format::Png, 1, 8));
+            assert_ne!(label.fingerprint(Format::Png, 1, 8), label.fingerprint(Format::Svg, 1, 8));
             assert_ne!(base, label.fingerprint(Format::Pdf, 2, 8));
             assert_ne!(base, label.fingerprint(Format::Pdf, 1, 12));
             // File boundaries count: "ab" + "c" is not "a" + "bc".
@@ -846,6 +877,39 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
         assert!(body_bytes(response).await.starts_with(b"\x89PNG"));
+    }
+
+    #[tokio::test]
+    async fn renders_svg() {
+        let response = post("/render?format=svg", LABEL).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/svg+xml");
+        let svg = String::from_utf8(body_bytes(response).await.to_vec()).unwrap();
+        assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
+    }
+
+    #[tokio::test]
+    async fn svg_page_parameter() {
+        let two = "^XA^PW100^LL50^FO1,1^GB10,10,10^FS^XZ^XA^PW200^FO1,1^GB10,10,10^FS^XZ";
+        let view_box = |svg: &[u8]| {
+            let svg = String::from_utf8_lossy(svg);
+            let start = svg.find("viewBox=\"").unwrap() + 9;
+            svg[start..].split('"').next().unwrap().to_owned()
+        };
+
+        let response = post("/render?format=svg", two).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(page_count(&response), "2");
+        assert!(view_box(&body_bytes(response).await).starts_with("0 0 100 "));
+
+        let response = post("/render?format=svg&page=2", two).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(view_box(&body_bytes(response).await).starts_with("0 0 200 "));
+
+        for bad in ["3", "0", "x"] {
+            let response = post(&format!("/render?format=svg&page={bad}"), two).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "page={bad}");
+        }
     }
 
     #[tokio::test]

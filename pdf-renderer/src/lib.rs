@@ -2,25 +2,20 @@
 //!
 //! Every element is emitted as native PDF content: text as embedded-font text objects,
 //! boxes/lines/circles and barcode bars/QR modules as filled paths, and ^GF graphics as
-//! 1-bit image masks. No raster of the whole label is ever produced.
-//!
-//! Coordinate system: the page content stream starts with a CTM that maps printer dots
-//! (origin top-left, y down) to PDF points. All modules therefore draw in dot units.
-//! Anything that renders glyphs must flip y back locally (see `text.rs`).
+//! 1-bit image masks. No raster of the whole label is ever produced. The layout comes from
+//! `vector_layout`; this crate is its PDF [`vector_layout::Surface`] (see `surface.rs`).
 
 use pdf_writer::writers::Resources;
-use pdf_writer::{Buf, Content, Filter, Finish, Name, Pdf, Rect, Ref};
+use pdf_writer::{Filter, Finish, Name, Pdf, Rect, Ref};
+use vector_layout::{Fonts, ImageMask};
 use zpl_state_manager::{DrawInstruction, PageSetup, DEFAULT_DPMM};
 
-mod barcodes;
 mod fonts;
-mod graphic;
-mod matrix;
-mod shapes;
-mod symbols;
-mod text;
+mod surface;
 
-pub use fonts::FontId;
+pub use vector_layout::FontId;
+
+use surface::PdfSurface;
 
 pub struct PdfRenderer {
     width: u32,
@@ -29,44 +24,6 @@ pub struct PdfRenderer {
     parallel: bool,
     inverted: bool,
     mirrored: bool,
-}
-
-/// Rendering state shared by all element modules.
-pub(crate) struct Ctx {
-    /// Page content stream, in dot coordinates (y down).
-    pub content: Content,
-    /// Fonts referenced so far; written as resources when the document is finished.
-    pub fonts: fonts::FontRegistry,
-    /// ^GF bitmaps; each becomes an /ImageMask XObject named `Im{index}`.
-    pub images: Vec<graphic::ImageMask>,
-    /// Set when a reverse (^FR) element used the `/GsDiff` difference blend state.
-    pub uses_difference: bool,
-    /// Gray level that prints black: 0 normally, 1 inside a reverse (^FR) element, where
-    /// white under the Difference blend mode inverts what is underneath.
-    pub ink: f32,
-    /// Printer resolution of the current page, for the bitmap font matrices and MaxiCode.
-    pub dpmm: u32,
-}
-
-impl Ctx {
-    pub fn new() -> Self {
-        Self {
-            content: Content::new(),
-            fonts: Default::default(),
-            images: Vec::new(),
-            uses_difference: false,
-            ink: 0.0,
-            dpmm: DEFAULT_DPMM,
-        }
-    }
-
-    /// Fill gray for a ZPL line color, honouring reverse printing.
-    pub fn gray(&self, color: zpl_parser::command::LineColor) -> f32 {
-        match color {
-            zpl_parser::command::LineColor::Black => self.ink,
-            zpl_parser::command::LineColor::White => 1.0 - self.ink,
-        }
-    }
 }
 
 impl PdfRenderer {
@@ -112,24 +69,17 @@ impl PdfRenderer {
     /// settings; the renderer's own page settings are not used. Fonts and images are shared
     /// by all pages, so each font is embedded once, subset to the glyphs of every page.
     pub fn render_pages(&self, pages: &[(PageSetup, &[DrawInstruction])]) -> Vec<u8> {
-        let mut ctx = Ctx::new();
-        let mut contents = Vec::with_capacity(pages.len());
+        let mut surface = PdfSurface::new();
+        surface.pages.reserve(pages.len());
+        let mut fonts = Fonts::default();
         for (setup, instructions) in pages {
-            // Points per format dot: 72 / dpi, times the ^JM / ^MU format scale.
-            let scale = 72.0 / setup.format_dpi();
-            ctx.dpmm = setup.dpmm;
-            begin_page(&mut ctx, setup, scale);
-            for instruction in *instructions {
-                render_instruction(&mut ctx, instruction);
-            }
-            let content = std::mem::replace(&mut ctx.content, Content::new()).finish();
-            contents.push((content, setup.width as f32 * scale, setup.height as f32 * scale));
+            vector_layout::render_page(&mut surface, &mut fonts, setup, instructions);
         }
-        self.write_document(ctx, contents)
+        self.write_document(surface, &fonts)
     }
 
-    /// `pages` holds each page's raw content stream and size in points.
-    fn write_document(&self, ctx: Ctx, pages: Vec<(Buf, f32, f32)>) -> Vec<u8> {
+    fn write_document(&self, surface: PdfSurface, fonts: &Fonts) -> Vec<u8> {
+        let PdfSurface { pages, fonts: used, images: masks, uses_difference, .. } = surface;
         let mut alloc = Ref::new(1);
         let catalog_id = alloc.bump();
         let pages_id = alloc.bump();
@@ -143,17 +93,17 @@ impl PdfRenderer {
 
         // With `parallel_fonts`, font subsetting runs on worker threads while this thread
         // deflates the rest.
-        let (programs, (contents, images)) = ctx.fonts.build_programs(self.parallel, || {
-            let images: Vec<Vec<u8>> = ctx.images.iter().map(|img| compress(&img.data)).collect();
+        let (programs, (contents, images)) = used.build_programs(fonts, self.parallel, || {
+            let images: Vec<Vec<u8>> = masks.iter().map(|img| compress(&img.data)).collect();
             let contents: Vec<Vec<u8>> = pages.iter().map(|(raw, ..)| compress(raw)).collect();
             (contents, images)
         });
 
-        let font_refs = ctx.fonts.write(&mut pdf, &mut alloc, programs);
+        let font_refs = used.write(fonts, &mut pdf, &mut alloc, programs);
         let image_refs: Vec<Ref> =
-            ctx.images.iter().zip(&images).map(|(img, data)| img.write(&mut pdf, &mut alloc, data)).collect();
+            masks.iter().zip(&images).map(|(img, data)| write_image_mask(img, &mut pdf, &mut alloc, data)).collect();
 
-        if ctx.uses_difference {
+        if uses_difference {
             pdf.ext_graphics(gs_diff_id).blend_mode(pdf_writer::types::BlendMode::Difference);
         }
 
@@ -171,7 +121,7 @@ impl PdfRenderer {
                 xobjects.pair(Name(format!("Im{i}").as_bytes()), *id);
             }
         }
-        if ctx.uses_difference {
+        if uses_difference {
             resources.ext_g_states().pair(Name(b"GsDiff"), gs_diff_id);
         }
         resources.finish();
@@ -190,29 +140,18 @@ impl PdfRenderer {
     }
 }
 
-/// Starts a page's content: the dots-to-points transform, ^PO / ^PM and the label stock.
-fn begin_page(ctx: &mut Ctx, setup: &PageSetup, scale: f32) {
-    let (w, h) = (setup.width as f32, setup.height as f32);
-
-    // Map dots (top-left origin, y down) to points (bottom-left origin, y up).
-    ctx.content.transform([scale, 0.0, 0.0, -scale, 0.0, h * scale]);
-    // ^PM mirrors left-right, ^POI turns the label upside down; both flips cancel x.
-    match (setup.inverted, setup.mirrored) {
-        (false, false) => {}
-        (false, true) => {
-            ctx.content.transform([-1.0, 0.0, 0.0, 1.0, w, 0.0]);
-        }
-        (true, false) => {
-            ctx.content.transform([-1.0, 0.0, 0.0, -1.0, w, h]);
-        }
-        (true, true) => {
-            ctx.content.transform([1.0, 0.0, 0.0, -1.0, 0.0, h]);
-        }
-    }
-
-    // Opaque white label stock, so ^FR (Difference blend) inverts against white rather than
-    // the transparent page backdrop, where it would just paint white.
-    ctx.content.set_fill_gray(1.0).rect(0.0, 0.0, w, h).fill_nonzero().set_fill_gray(0.0);
+/// Writes `mask` as an /ImageMask XObject; `compressed` is `compress(&mask.data)`.
+fn write_image_mask(mask: &ImageMask, pdf: &mut Pdf, alloc: &mut Ref, compressed: &[u8]) -> Ref {
+    let id = alloc.bump();
+    let mut image = pdf.image_xobject(id, compressed);
+    image.filter(Filter::FlateDecode);
+    image.width(mask.width as i32);
+    image.height(mask.height as i32);
+    image.image_mask(true);
+    image.bits_per_component(1);
+    // Default decode paints sample 0; invert so set bits (black dots) paint.
+    image.decode([1.0, 0.0]);
+    id
 }
 
 /// zlib-compresses `data` at level 1: a few percent larger than level 6 but roughly twice
@@ -252,34 +191,6 @@ pub(crate) fn compress(data: &[u8]) -> Vec<u8> {
             }
         }
     })
-}
-
-fn render_instruction(ctx: &mut Ctx, instruction: &DrawInstruction) {
-    match instruction {
-        DrawInstruction::DrawText { .. } => text::render(ctx, instruction),
-        DrawInstruction::DrawBarcode { .. }
-        | DrawInstruction::DrawLinear { .. }
-        | DrawInstruction::DrawQrCode { .. }
-        | DrawInstruction::DrawDataMatrix { .. }
-        | DrawInstruction::DrawPdf417 { .. }
-        | DrawInstruction::DrawAztec { .. } => barcodes::render(ctx, instruction),
-        DrawInstruction::DrawBox { .. }
-        | DrawInstruction::DrawCircle { .. }
-        | DrawInstruction::DrawEllipse { .. }
-        | DrawInstruction::DrawDiagonalLine { .. } => shapes::render(ctx, instruction),
-        DrawInstruction::DrawGraphicField { .. } => graphic::render(ctx, instruction),
-        DrawInstruction::DrawSymbol { .. } => symbols::render(ctx, instruction),
-        DrawInstruction::Reverse(inner) => {
-            // Painting white with the Difference blend mode inverts the backdrop.
-            ctx.uses_difference = true;
-            ctx.content.save_state();
-            ctx.content.set_parameters(Name(b"GsDiff")).set_fill_gray(1.0);
-            let ink = std::mem::replace(&mut ctx.ink, 1.0);
-            render_instruction(ctx, inner);
-            ctx.ink = ink;
-            ctx.content.restore_state();
-        }
-    }
 }
 
 pub fn save_pdf(bytes: &[u8], path: &str) -> std::io::Result<()> {
@@ -360,5 +271,254 @@ mod tests {
         let pdf = String::from_utf8_lossy(&pdf);
         assert_eq!(count(&pdf, "/Type /Page\n"), 1);
         assert!(pdf.contains("/MediaBox [0 0 72 72]"));
+    }
+
+    fn text(text: &str, font: zpl_parser::command::FontName, orientation: zpl_parser::command::Orientation) -> DrawInstruction {
+        DrawInstruction::DrawText {
+            x: 50,
+            y: 60,
+            text: text.into(),
+            font,
+            height: 40,
+            width: 0,
+            orientation,
+            justification: zpl_parser::command::Justification::Left,
+            anchor: zpl_state_manager::TextAnchor::Top,
+            block: None,
+            direction: zpl_parser::command::FieldDirection::Horizontal,
+            char_gap: 0,
+            custom_font: None,
+            layout: Default::default(),
+        }
+    }
+
+    fn font0(s: &str) -> DrawInstruction {
+        text(s, zpl_parser::command::FontName::Font0, zpl_parser::command::Orientation::Normal)
+    }
+
+    fn with_custom(mut ins: DrawInstruction, data: Vec<u8>) -> DrawInstruction {
+        if let DrawInstruction::DrawText { custom_font, .. } = &mut ins {
+            *custom_font = Some(std::sync::Arc::new(data));
+        }
+        ins
+    }
+
+    /// The raw (uncompressed) content stream drawing `instructions`, with no page set up.
+    fn content(instructions: &[DrawInstruction]) -> String {
+        let mut surface = PdfSurface::new();
+        let mut fonts = Fonts::default();
+        for instruction in instructions {
+            vector_layout::render_instruction(&mut surface, &mut fonts, DEFAULT_DPMM, instruction);
+        }
+        String::from_utf8_lossy(&surface.content.finish()).into_owned()
+    }
+
+    fn content_of(zpl: &str) -> String {
+        let pages = StateManager::new().process_pages(Parser::new(zpl).parse().unwrap());
+        content(&pages[0].instructions)
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// Every FlateDecode stream of `pdf`, inflated.
+    fn streams(pdf: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = pdf;
+        while let Some(i) = rest.windows(7).position(|w| w == b"stream\n") {
+            let body = &rest[i + 7..];
+            let end = body.windows(10).position(|w| w == b"\nendstream").unwrap_or(body.len());
+            if let Ok(data) = miniz_oxide::inflate::decompress_to_vec_zlib(&body[..end]) {
+                out.push(String::from_utf8_lossy(&data).into_owned());
+            }
+            rest = &body[(end + 10).min(body.len())..];
+        }
+        out
+    }
+
+    #[test]
+    fn page_maps_dots_to_points_and_paints_the_stock() {
+        let pdf = PdfRenderer::new(406, 203).render(&[]);
+        let page = streams(&pdf).into_iter().find(|s| s.contains(" cm")).unwrap();
+        assert!(page.starts_with("0.3546798 0 0 -0.3546798 0 72 cm\n1 g\n0 0 406 203 re\nf\n0 g"), "{page}");
+        let flipped = PdfRenderer::for_page(&PageSetup { inverted: true, ..PageSetup::default() }).render(&[]);
+        assert!(streams(&flipped).iter().any(|s| s.contains("-1 0 0 -1 812 1218 cm")));
+    }
+
+    #[test]
+    fn reverse_uses_the_difference_blend_state() {
+        let c = content_of("^XA^FO10,20^FR^GB100,50,50^FS^XZ");
+        assert!(c.starts_with("q\n/GsDiff gs\n1 g\n"), "{c}");
+        assert!(c.trim_end().ends_with("Q\nQ"), "{c}");
+        let pdf = render_zpl("^XA^FO10,20^FR^GB100,50,50^FS^XZ");
+        assert!(pdf.contains("/BM /Difference") && pdf.contains("/GsDiff"));
+        assert!(!render_zpl("^XA^FO10,20^GB100,50,50^FS^XZ").contains("/GsDiff"));
+    }
+
+    #[test]
+    fn image_masks_are_flipped_into_place() {
+        let c = content_of("^XA^FO10,20^GFA,2,2,1,FF00^FS^XZ");
+        assert_eq!(c, "q\n8 0 0 -2 10 22 cm\n0 g\n/Im0 Do\nQ");
+    }
+
+    #[test]
+    fn writes_image_mask_xobject() {
+        let m = ImageMask::from_rows(1, &[0xAA, 0x55]).unwrap();
+        let mut pdf = Pdf::new();
+        let mut alloc = Ref::new(10);
+        let id = write_image_mask(&m, &mut pdf, &mut alloc, &compress(&m.data));
+        assert_eq!(id, Ref::new(10));
+        let bytes = pdf.finish();
+        let s = String::from_utf8_lossy(&bytes);
+        assert!(s.contains("/ImageMask true"));
+        assert!(s.contains("/BitsPerComponent 1"));
+        assert!(s.contains("/Decode [1 0]"));
+        assert!(s.contains("/FlateDecode"));
+        assert!(s.contains("/Width 8"));
+        assert!(s.contains("/Height 2"));
+    }
+
+    #[test]
+    fn char_gap_spacing_is_reset_after_the_text() {
+        let c = content_of("^XA^FO50,60^A0N,40^FP,8^FDABC^FS^XZ");
+        // 8 dots at a 40-dot em is 0.2 text-space units.
+        assert!(c.contains("0.2 Tc"), "{c}");
+        assert!(c.contains("0 Tc\nET"), "{c}");
+        assert!(!content_of("^XA^FO50,60^A0N,40^FDABC^FS^XZ").contains("Tc"));
+    }
+
+    #[test]
+    fn stroked_text_keeps_its_state_to_itself() {
+        let c = content_of("^XA^FO50,60^ADN^FP,3^FDXY^FS^XZ");
+        assert!(c.contains("1 j\n0 G\nBT\n2 Tr\n/F1 1 Tf"), "{c}");
+        // Text state is restored with the graphics state around the stroked text.
+        assert!(c.trim_end().ends_with("ET\nQ"), "{c}");
+        assert!(!c.contains("0 Tc"), "{c}");
+    }
+
+    #[test]
+    fn shaped_glyphs_are_shown_with_tj() {
+        let mut ins = font0("بيت office");
+        if let DrawInstruction::DrawText { layout, .. } = &mut ins {
+            *layout = zpl_parser::command::TextLayout { default_glyph: false, bidi: true, shaping: true, opentype: true };
+        }
+        let c = content(&[ins]);
+        assert!(c.contains("TJ"), "{c}");
+        // One font switch per font change, not per run.
+        assert_eq!(c.matches(" Tf").count(), 2, "{c}");
+    }
+
+    #[test]
+    fn draw_text_embeds_type0_font_with_tounicode() {
+        let pdf = PdfRenderer::new(400, 300).render(&[font0("Hello 123")]);
+        assert!(pdf.starts_with(b"%PDF"));
+        assert!(contains(&pdf, b"/Type0"));
+        assert!(contains(&pdf, b"/ToUnicode"));
+        assert!(contains(&pdf, b"/Identity-H"));
+        assert!(contains(&pdf, b"/F0"));
+    }
+
+    #[test]
+    fn truetype_font_uses_fontfile2_and_identity_gid_map() {
+        let mut used = fonts::UsedFonts::default();
+        let (name, gids) = used.use_glyphs(FontId::DejaVuMono, "0123");
+        assert_eq!(name.0, b"F1");
+        assert!(gids.iter().all(|&g| g != 0));
+        let fonts = Fonts::default();
+        let mut pdf = Pdf::new();
+        let mut alloc = Ref::new(1);
+        let (programs, ()) = used.build_programs(&fonts, true, || ());
+        let refs = used.write(&fonts, &mut pdf, &mut alloc, programs);
+        assert_eq!(refs.len(), 1);
+        let bytes = pdf.finish();
+        assert!(contains(&bytes, b"/CIDFontType2"));
+        assert!(contains(&bytes, b"/FontFile2"));
+        assert!(contains(&bytes, b"/CIDToGIDMap /Identity"));
+    }
+
+    #[test]
+    fn all_orientations_render() {
+        use zpl_parser::command::Orientation;
+        for o in [Orientation::Normal, Orientation::Rotated90, Orientation::Rotated180, Orientation::Rotated270] {
+            let pdf = PdfRenderer::new(400, 300).render(&[text("AB", zpl_parser::command::FontName::Font0, o)]);
+            assert!(contains(&pdf, b"/Type0"));
+        }
+    }
+
+    #[test]
+    fn fallback_fonts_are_embedded_and_unused_ones_are_not() {
+        let pdf = PdfRenderer::new(400, 300).render(&[font0("AЖB")]);
+        assert!(contains(&pdf, b"ZplSansCn") && contains(&pdf, b"DejaVuSans-Bold"));
+        // Every character from the fallback: font 0 is never shown, so not embedded.
+        let pdf = PdfRenderer::new(400, 300).render(&[font0("ЖЖ")]);
+        assert!(!contains(&pdf, b"ZplSansCn") && contains(&pdf, b"DejaVuSans-Bold"));
+    }
+
+    #[test]
+    fn custom_truetype_font_is_embedded_and_subset() {
+        let ins = with_custom(font0("Hello"), FontId::DejaVuMono.data().to_vec());
+        assert!(content(std::slice::from_ref(&ins)).contains("/C0 1 Tf"));
+        let pdf = PdfRenderer::new(400, 300).render(&[ins.clone(), ins]);
+        assert!(contains(&pdf, b"/FontFile2") && contains(&pdf, b"/CIDFontType2"));
+        assert!(contains(&pdf, b"+DejaVuSansMono"));
+        // Subset: far smaller than the 340 KB font.
+        assert!(pdf.len() < 30_000, "{}", pdf.len());
+    }
+
+    #[test]
+    fn custom_cff_font_uses_fontfile3() {
+        let pdf = PdfRenderer::new(400, 300).render(&[with_custom(font0("Hello"), FontId::Triumvirate.data().to_vec())]);
+        assert!(contains(&pdf, b"/FontFile3") && contains(&pdf, b"/CIDFontType0C"));
+    }
+
+    #[test]
+    fn unparseable_custom_font_falls_back_to_font_zero() {
+        let pdf = PdfRenderer::new(400, 300).render(&[with_custom(font0("Hello"), b"not a font".to_vec())]);
+        assert!(contains(&pdf, b"ZplSansCn") && !contains(&pdf, b"/C0"));
+    }
+
+    #[test]
+    fn tounicode_maps_shaped_glyphs_to_source_text() {
+        let layout = zpl_parser::command::TextLayout { default_glyph: false, bidi: true, shaping: true, opentype: true };
+        let shaped = |s: &str| {
+            let mut ins = font0(s);
+            if let DrawInstruction::DrawText { layout: l, .. } = &mut ins {
+                *l = layout;
+            }
+            ins
+        };
+        let pdf = PdfRenderer::new(600, 300).render(&[shaped("office"), shaped("بيت")]);
+        let cmaps: String = streams(&pdf).into_iter().filter(|s| s.contains("beginbfchar") || s.contains("beginbfrange")).collect();
+        let cmaps = cmaps.to_uppercase();
+        // The "ffi" or "fi" ligature maps back to its characters.
+        assert!(cmaps.contains("<00660069>") || cmaps.contains("<006600660069>"), "{cmaps}");
+        // Arabic contextual forms map to the base letters.
+        for c in ["<0628>", "<064A>", "<062A>"] {
+            assert!(cmaps.contains(c), "{c} missing in {cmaps}");
+        }
+    }
+
+    #[test]
+    fn writes_sample_pdf_when_requested() {
+        use zpl_parser::command::Orientation;
+        if let Ok(path) = std::env::var("PDF_TEXT_SAMPLE") {
+            let ins: Vec<_> = [
+                (Orientation::Normal, 20, 20),
+                (Orientation::Rotated90, 300, 20),
+                (Orientation::Rotated180, 20, 200),
+                (Orientation::Rotated270, 300, 380),
+            ]
+            .into_iter()
+            .map(|(o, x, y)| {
+                let mut ins = text("Hello World", zpl_parser::command::FontName::Font0, o);
+                if let DrawInstruction::DrawText { x: ix, y: iy, .. } = &mut ins {
+                    (*ix, *iy) = (x, y);
+                }
+                ins
+            })
+            .collect();
+            std::fs::write(&path, PdfRenderer::new(406, 406).render(&ins)).unwrap();
+        }
     }
 }

@@ -13,3 +13,4 @@ zpl-parser = { path = "../zpl-parser" }
 zpl-state-manager = { path = "../zpl-state-manager" }
 png-renderer = { path = "../png-renderer" }
 pdf-renderer = { path = "../pdf-renderer" }
+svg-renderer = { path = "../svg-renderer" }

@@ -6,77 +6,33 @@
 //! *remapped* glyph IDs: for TrueType `/CIDToGIDMap /Identity` maps CID == GID, and for CFF
 //! the CIDs address the subset's glyphs directly.
 //!
-//! Besides the built-in fonts ([`FontId`]) the registry holds TrueType/OpenType fonts
-//! downloaded by the label (~DU / ~DT / ~DY), registered per render with
-//! [`FontRegistry::register_custom`] and parsed once per registry.
+//! The faces themselves, built in or downloaded by the label, come from
+//! [`vector_layout::Fonts`].
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
 
 use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap};
 use pdf_writer::{Filter, Finish, Name, Pdf, Rect, Ref, Str};
 use subsetter::GlyphRemapper;
 use ttf_parser::{Face, GlyphId, RawFace, Tag};
+use vector_layout::{FontId, FontKey, Fonts};
 
-/// Fonts built into the renderer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum FontId {
-    /// ZplSansCn-Bold.otf (CFF, TeX Gyre Heros Cn Bold with font 0 metrics) — ZPL scalable font 0 / text default.
-    Triumvirate,
-    /// DejaVuSansMono.ttf — barcode interpretation lines and the bitmap fonts A, C, D, F, G.
-    DejaVuMono,
-    /// DejaVuSans-Bold.ttf — per-character fallback for glyphs the other fonts lack
-    /// (Greek, Cyrillic, symbols such as ™ ® €, ...).
-    DejaVuSansBold,
-    /// OCRB.otf (CFF) — bitmap font E.
-    OcrB,
-    /// OCRA.ttf — bitmap font H.
-    OcrA,
-    /// DejaVuSansMono-Bold.ttf — bitmap font B.
-    DejaVuMonoBold,
+/// Page resource name of a built-in font.
+fn resource_name(id: FontId) -> Name<'static> {
+    match id {
+        FontId::Triumvirate => Name(b"F0"),
+        FontId::DejaVuMono => Name(b"F1"),
+        FontId::DejaVuSansBold => Name(b"F2"),
+        FontId::OcrB => Name(b"F3"),
+        FontId::OcrA => Name(b"F4"),
+        FontId::DejaVuMonoBold => Name(b"F5"),
+    }
 }
 
-/// Number of [`FontId`]s, for the per-font caches.
-pub(crate) const BUILTIN_FONTS: usize = 6;
-
-
-impl FontId {
-    /// Raw font file bytes. The files are included by png-renderer, which renders with the
-    /// same fonts, and read from its statics at run time: a `static` initialised from them
-    /// would be const-evaluated and give this crate a second copy of every font.
-    pub(crate) fn data(self) -> &'static [u8] {
-        match self {
-            FontId::Triumvirate => png_renderer::TRIUMVIRATE,
-            FontId::DejaVuMono => png_renderer::DEJAVU_SANS_MONO,
-            // pdf-renderer/fonts/DejaVuSans-Bold.ttf
-            FontId::DejaVuSansBold => png_renderer::DEJAVU_SANS_BOLD,
-            FontId::OcrB => png_renderer::OCR_B,
-            FontId::OcrA => png_renderer::OCR_A,
-            FontId::DejaVuMonoBold => png_renderer::DEJAVU_SANS_MONO_BOLD,
-        }
-    }
-
-    /// Parsed font face (parsed once, cached for the process lifetime).
-    pub(crate) fn face(self) -> &'static Face<'static> {
-        static FACES: [OnceLock<Face<'static>>; BUILTIN_FONTS] = [const { OnceLock::new() }; BUILTIN_FONTS];
-        FACES[self as usize].get_or_init(|| Face::parse(self.data(), 0).expect("embedded font must parse"))
-    }
-
-    /// Page resource name of this font.
-    pub(crate) fn resource_name(self) -> Name<'static> {
-        match self {
-            FontId::Triumvirate => Name(b"F0"),
-            FontId::DejaVuMono => Name(b"F1"),
-            FontId::DejaVuSansBold => Name(b"F2"),
-            FontId::OcrB => Name(b"F3"),
-            FontId::OcrA => Name(b"F4"),
-            FontId::DejaVuMonoBold => Name(b"F5"),
-        }
-    }
-
-    /// PostScript name used as /BaseFont.
-    fn base_font(self) -> &'static str {
-        match self {
+/// PostScript name of `key`, used as /BaseFont.
+fn base_font(fonts: &Fonts, key: FontKey) -> String {
+    match key {
+        FontKey::Builtin(id) => match id {
             FontId::Triumvirate => "ZplSansCn-Bold",
             FontId::DejaVuMono => "DejaVuSansMono",
             FontId::DejaVuSansBold => "DejaVuSans-Bold",
@@ -84,31 +40,8 @@ impl FontId {
             FontId::OcrA => "OCRA",
             FontId::DejaVuMonoBold => "DejaVuSansMono-Bold",
         }
-    }
-
-    /// Shaping face over the same bytes as [`FontId::data`] (built once, cached).
-    pub(crate) fn shaper(self) -> &'static rustybuzz::Face<'static> {
-        static SHAPERS: [OnceLock<rustybuzz::Face<'static>>; BUILTIN_FONTS] = [const { OnceLock::new() }; BUILTIN_FONTS];
-        SHAPERS[self as usize].get_or_init(|| rustybuzz::Face::from_face(self.face().clone()))
-    }
-
-    /// Glyph ID for `ch` (0 / .notdef when the font has no glyph for it).
-    pub(crate) fn glyph(self, ch: char) -> u16 {
-        self.face().glyph_index(ch).map(|g| g.0).unwrap_or(0)
-    }
-}
-
-/// A font the registry can show text in: built in, or downloaded by the label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum FontKey {
-    Builtin(FontId),
-    /// Index into [`FontRegistry::custom`].
-    Custom(u16),
-}
-
-impl From<FontId> for FontKey {
-    fn from(id: FontId) -> Self {
-        FontKey::Builtin(id)
+        .to_owned(),
+        FontKey::Custom(i) => postscript_name(fonts.face(key)).unwrap_or_else(|| format!("ZplCustom{i}")),
     }
 }
 
@@ -125,7 +58,7 @@ impl ResName {
         let mut buf = [0u8; 8];
         let len = match key {
             FontKey::Builtin(id) => {
-                let n = id.resource_name().0;
+                let n = resource_name(id).0;
                 buf[..n.len()].copy_from_slice(n);
                 n.len()
             }
@@ -144,53 +77,6 @@ impl ResName {
     }
 }
 
-/// A downloaded font. `face` borrows `data`'s heap buffer, so it is declared first and
-/// therefore dropped first; the buffer is never mutated (it sits behind an `Arc`).
-struct CustomFont {
-    /// Shaping face, built on first use (^PA shaping); borrows `data` like `face`.
-    shaper: OnceLock<Option<rustybuzz::Face<'static>>>,
-    face: Option<Face<'static>>,
-    data: Arc<Vec<u8>>,
-    /// PostScript name for /BaseFont.
-    base_font: String,
-}
-
-impl CustomFont {
-    fn new(data: &Arc<Vec<u8>>, index: usize) -> Self {
-        let data = Arc::clone(data);
-        // SAFETY: the bytes live on the heap owned by `data`, which this struct keeps alive
-        // and never mutates; `face` is dropped before `data` (field order), and the face is
-        // only handed out with lifetimes bounded by a borrow of the registry.
-        let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) };
-        let face = Face::parse(bytes, 0).ok().filter(|face| usable(bytes, face));
-        let base_font = face
-            .as_ref()
-            .and_then(postscript_name)
-            .unwrap_or_else(|| format!("ZplCustom{index}"));
-        CustomFont { shaper: OnceLock::new(), face, data, base_font }
-    }
-}
-
-/// Whether `face` has outlines the subsetter can embed. TrueType subsetting failures are
-/// survivable (the whole font is embedded instead, see [`FontProgram::build`]); CFF ones are
-/// not, so CFF fonts get a trial subset up front. CFF2 / bitmap-only fonts are rejected.
-fn usable(data: &[u8], face: &Face) -> bool {
-    let raw = face.raw_face();
-    if raw.table(Tag::from_bytes(b"glyf")).is_some() {
-        return face.number_of_glyphs() > 0;
-    }
-    if raw.table(Tag::from_bytes(b"CFF ")).is_some() {
-        let mut remapper = GlyphRemapper::new();
-        for ch in ['A', '0', 'a'] {
-            if let Some(g) = face.glyph_index(ch) {
-                remapper.remap(g.0);
-            }
-        }
-        return subsetter::subset(data, 0, &remapper).is_ok();
-    }
-    false
-}
-
 /// PostScript name from the `name` table, restricted to characters valid in a PDF name.
 fn postscript_name(face: &Face) -> Option<String> {
     let name = face
@@ -204,15 +90,14 @@ fn postscript_name(face: &Face) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
+/// The glyphs a document shows from each font, for subsetting and ToUnicode.
 #[derive(Default)]
-pub(crate) struct FontRegistry {
+pub(crate) struct UsedFonts {
     used: BTreeMap<FontKey, UsedGlyphs>,
-    /// Downloaded fonts seen in this render (parsed or not), in registration order.
-    custom: Vec<CustomFont>,
 }
 
 /// Glyphs used from one font.
-struct UsedGlyphs {
+pub(crate) struct UsedGlyphs {
     /// Original GID -> subset GID.
     remapper: GlyphRemapper,
     /// Subset GID -> (original GID, the text it represents for ToUnicode).
@@ -227,138 +112,45 @@ impl Default for UsedGlyphs {
 }
 
 impl UsedGlyphs {
-    /// Records `gid` (showing `ch`) and returns its subset ID.
-    fn add(&mut self, ch: char, gid: u16) -> u16 {
+    /// Records glyph `gid` standing for `text` (the source characters of its cluster, for
+    /// ToUnicode; empty for none) and returns its 2-byte subset code. Glyph IDs need not be
+    /// reachable through the cmap (contextual forms, ligatures).
+    pub(crate) fn add(&mut self, text: &str, gid: u16) -> u16 {
         let cid = self.remapper.remap(gid);
-        self.glyphs.entry(cid).or_insert_with(|| (gid, if gid == 0 { String::new() } else { ch.to_string() }));
+        self.glyphs.entry(cid).or_insert_with(|| (gid, if gid == 0 { String::new() } else { text.to_owned() }));
         cid
     }
 }
 
-impl FontRegistry {
-    /// Registers a downloaded font. Returns `None` when it can't be parsed or embedded, in
-    /// which case callers fall back to a built-in font. The same `Arc` (or identical bytes)
-    /// yields the same key, so a font is parsed at most once per render.
-    pub fn register_custom(&mut self, data: &Arc<Vec<u8>>) -> Option<FontKey> {
-        let index = match self
-            .custom
-            .iter()
-            .position(|c| Arc::ptr_eq(&c.data, data) || (c.data.len() == data.len() && c.data[..] == data[..]))
-        {
-            Some(i) => i,
-            None => {
-                let index = self.custom.len();
-                if index > u16::MAX as usize {
-                    return None;
-                }
-                self.custom.push(CustomFont::new(data, index));
-                index
-            }
-        };
-        self.custom[index].face.as_ref().map(|_| FontKey::Custom(index as u16))
-    }
-
-    /// Parsed face of `key`. Custom keys only come from [`FontRegistry::register_custom`],
-    /// which hands them out for parsed fonts only.
-    pub fn face(&self, key: FontKey) -> &Face<'_> {
-        match key {
-            FontKey::Builtin(id) => id.face(),
-            FontKey::Custom(i) => self.custom[i as usize].face.as_ref().expect("custom font key without a face"),
-        }
-    }
-
-    /// Shaping face of `key`, over the same font bytes that get embedded.
-    pub fn shaper(&self, key: FontKey) -> &rustybuzz::Face<'_> {
-        match key {
-            FontKey::Builtin(id) => id.shaper(),
-            FontKey::Custom(i) => {
-                let custom = &self.custom[i as usize];
-                custom
-                    .shaper
-                    .get_or_init(|| custom.face.clone().map(rustybuzz::Face::from_face))
-                    .as_ref()
-                    .expect("custom font key without a face")
-            }
-        }
-    }
-
-    fn data(&self, key: FontKey) -> &[u8] {
-        match key {
-            FontKey::Builtin(id) => id.data(),
-            FontKey::Custom(i) => &self.custom[i as usize].data,
-        }
-    }
-
-    fn base_font(&self, key: FontKey) -> &str {
-        match key {
-            FontKey::Builtin(id) => id.base_font(),
-            FontKey::Custom(i) => &self.custom[i as usize].base_font,
-        }
+impl UsedFonts {
+    /// The glyphs used from `key` so far.
+    pub fn of(&mut self, key: FontKey) -> &mut UsedGlyphs {
+        self.used.entry(key).or_default()
     }
 
     /// Records the glyphs needed to show `text` in `font`. Returns the font's resource
     /// name and the subset glyph IDs (2-byte CIDs) in display order.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn use_glyphs(&mut self, font: FontId, text: &str) -> (Name<'static>, Vec<u16>) {
-        let used = self.used.entry(font.into()).or_default();
-        let gids = text.chars().map(|ch| used.add(ch, font.glyph(ch))).collect();
-        (font.resource_name(), gids)
-    }
-
-    /// Records the `(char, original GID)` pairs shown in `key` and appends their 2-byte
-    /// subset codes to `out`. Returns the font's resource name.
-    pub fn use_glyph_ids(&mut self, key: FontKey, glyphs: impl Iterator<Item = (char, u16)>, out: &mut Vec<u8>) -> ResName {
-        let used = self.used.entry(key).or_default();
-        for (ch, gid) in glyphs {
-            out.extend_from_slice(&used.add(ch, gid).to_be_bytes());
-        }
-        ResName::of(key)
-    }
-
-    /// Records one (possibly shaped) glyph of `key` standing for `text` (the source
-    /// characters of its cluster, for ToUnicode; empty for none) and returns its 2-byte code.
-    /// Glyph IDs need not be reachable through the cmap (contextual forms, ligatures).
-    pub fn use_glyph(&mut self, key: FontKey, gid: u16, text: &str) -> u16 {
-        let used = self.used.entry(key).or_default();
-        let cid = used.remapper.remap(gid);
-        used.glyphs.entry(cid).or_insert_with(|| (gid, if gid == 0 { String::new() } else { text.to_owned() }));
-        cid
-    }
-
-    /// Records `text` shown entirely in `key` and appends its 2-byte subset codes to
-    /// `out`. Returns `None` (leaving `out` truncated to its old length) as soon as `key`
-    /// lacks a glyph, so the caller can lay the text out with fallback fonts instead.
-    pub fn use_text(&mut self, key: FontKey, text: &str, out: &mut Vec<u8>) -> Option<ResName> {
-        let face = match key {
-            FontKey::Builtin(id) => id.face(),
-            FontKey::Custom(i) => self.custom[i as usize].face.as_ref()?,
-        };
-        let used = self.used.entry(key).or_default();
-        let start = out.len();
-        for ch in text.chars() {
-            let Some(gid) = face.glyph_index(ch) else {
-                out.truncate(start);
-                return None;
-            };
-            out.extend_from_slice(&used.add(ch, gid.0).to_be_bytes());
-        }
-        Some(ResName::of(key))
+        let used = self.of(font.into());
+        let gids = text.chars().map(|ch| used.add(ch.encode_utf8(&mut [0; 4]), font.glyph(ch))).collect();
+        (resource_name(font), gids)
     }
 
     /// Subsets and deflates the program of every used font (the bulk of the document's
     /// cost) while `main` runs. With `parallel`, each font gets its own scoped thread;
     /// otherwise everything runs on the calling thread. Programs are in `write` order.
-    pub fn build_programs<R: Send>(&self, parallel: bool, main: impl FnOnce() -> R) -> (Vec<FontProgram>, R) {
+    pub fn build_programs<R: Send>(&self, fonts: &Fonts, parallel: bool, main: impl FnOnce() -> R) -> (Vec<FontProgram>, R) {
         if !parallel {
             let result = main();
-            let programs = self.used.iter().map(|(&key, used)| FontProgram::build(self, key, used)).collect();
+            let programs = self.used.iter().map(|(&key, used)| FontProgram::build(fonts, key, used)).collect();
             return (programs, result);
         }
         std::thread::scope(|scope| {
             let handles: Vec<_> = self
                 .used
                 .iter()
-                .map(|(&key, used)| scope.spawn(move || FontProgram::build(self, key, used)))
+                .map(|(&key, used)| scope.spawn(move || FontProgram::build(fonts, key, used)))
                 .collect();
             let result = main();
             let programs = handles.into_iter().map(|h| h.join().expect("font program thread panicked")).collect();
@@ -367,13 +159,13 @@ impl FontRegistry {
     }
 
     /// Writes every used font into `pdf`; returns (resource name, font dict ref).
-    /// `programs` comes from [`FontRegistry::build_programs`].
-    pub fn write(&self, pdf: &mut Pdf, alloc: &mut Ref, programs: Vec<FontProgram>) -> Vec<(String, Ref)> {
+    /// `programs` comes from [`UsedFonts::build_programs`].
+    pub fn write(&self, fonts: &Fonts, pdf: &mut Pdf, alloc: &mut Ref, programs: Vec<FontProgram>) -> Vec<(String, Ref)> {
         self.used
             .iter()
             .zip(programs)
             .map(|((&key, used), program)| {
-                let id = write_font(pdf, alloc, self.face(key), self.base_font(key), used, program);
+                let id = write_font(pdf, alloc, fonts.face(key), &base_font(fonts, key), used, program);
                 (String::from_utf8_lossy(ResName::of(key).name().0).into_owned(), id)
             })
             .collect()
@@ -393,10 +185,10 @@ pub(crate) struct FontProgram {
 }
 
 impl FontProgram {
-    fn build(registry: &FontRegistry, key: FontKey, used: &UsedGlyphs) -> Self {
-        let data = registry.data(key);
+    fn build(fonts: &Fonts, key: FontKey, used: &UsedGlyphs) -> Self {
+        let data = fonts.data(key);
         // CFF outlines: embed the bare (now CID-keyed) CFF table.
-        let is_cff = registry.face(key).raw_face().table(Tag::from_bytes(b"CFF ")).is_some();
+        let is_cff = fonts.face(key).raw_face().table(Tag::from_bytes(b"CFF ")).is_some();
         let subset = match subsetter::subset(data, 0, &used.remapper) {
             Ok(subset) => subset,
             Err(_) if !is_cff => {

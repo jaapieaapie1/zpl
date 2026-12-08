@@ -3,12 +3,12 @@
 
 use crate::barcodes::{bars_placement, fill_rects, interpretation, interpretation_sized, line_gap, runs};
 use crate::text;
-use crate::{Ctx, FontId};
+use crate::{Ctx, FillRule, FontId, Surface};
 use zpl_parser::command::{Code49Interpretation, Orientation, PostalKind};
 use zpl_state_manager::{DrawInstruction, SymbolSpec};
 use zpl_symbols::{RowHeight, Stacked, composite, databar, maxicode, micropdf, postal, stacked};
 
-pub(crate) fn render(ctx: &mut Ctx, instruction: &DrawInstruction) {
+pub(crate) fn render<S: Surface>(ctx: &mut Ctx<S>, instruction: &DrawInstruction) {
     let DrawInstruction::DrawSymbol { x, y, data, orientation, bottom, right, spec } = instruction else { return };
     let at = Place { x: *x, y: *y, orientation: *orientation, bottom: *bottom, right: *right };
     match *spec {
@@ -175,12 +175,12 @@ fn stacked_rects(symbol: &Stacked, heights: &Heights, top: u32) -> (Vec<Rect>, u
     (rects, symbol.width * heights.module.max(1), y)
 }
 
-fn draw_stacked(ctx: &mut Ctx, symbol: &Stacked, at: Place, heights: &Heights) {
+fn draw_stacked<S: Surface>(ctx: &mut Ctx<S>, symbol: &Stacked, at: Place, heights: &Heights) {
     draw_stacked_with_text(ctx, symbol, at, heights, None);
 }
 
 /// Draws `symbol`, optionally with an interpretation line above (`true`) or below it.
-fn draw_stacked_with_text(ctx: &mut Ctx, symbol: &Stacked, at: Place, heights: &Heights, text: Option<(&str, bool)>) {
+fn draw_stacked_with_text<S: Surface>(ctx: &mut Ctx<S>, symbol: &Stacked, at: Place, heights: &Heights, text: Option<(&str, bool)>) {
     let size = (heights.module.max(1) * 9) as f32;
     let line = text.map(|_| (size * 1.3).ceil() as u32).unwrap_or(0);
     let above = matches!(text, Some((_, true)));
@@ -194,23 +194,23 @@ fn draw_stacked_with_text(ctx: &mut Ctx, symbol: &Stacked, at: Place, heights: &
 }
 
 /// Monospaced interpretation-line text centred on `cx` in the frame of `matrix`.
-fn centered_text(ctx: &mut Ctx, matrix: [f32; 6], text: &str, cx: f32, baseline: f32, size: f32) {
+fn centered_text<S: Surface>(ctx: &mut Ctx<S>, matrix: [f32; 6], text: &str, cx: f32, baseline: f32, size: f32) {
     if text.is_empty() {
         return;
     }
     let advance = text::char_advance(FontId::DejaVuMono, '0') * size;
     let x = cx - advance * text.chars().count() as f32 / 2.0;
-    ctx.content.save_state();
-    ctx.content.transform(matrix);
-    ctx.content.set_fill_gray(ctx.ink);
+    ctx.surface.save();
+    ctx.surface.transform(matrix);
+    ctx.surface.set_fill(ctx.ink);
     text::show_text(ctx, FontId::DejaVuMono, text, x, baseline, size, size);
-    ctx.content.restore_state();
+    ctx.surface.restore();
 }
 
 /// TLC39: the MicroPDF417 sits directly above the Code 39, left aligned, one micro row apart.
 #[allow(clippy::too_many_arguments)]
-fn draw_tlc39(
-    ctx: &mut Ctx,
+fn draw_tlc39<S: Surface>(
+    ctx: &mut Ctx<S>,
     symbol: &micropdf::Tlc39,
     at: Place,
     module: u32,
@@ -241,8 +241,8 @@ fn draw_tlc39(
 
 /// Height-modulated bars placed by the bars like 1D barcodes; the interpretation line as the
 /// PNG renderer's `postal_frame` draws it.
-fn draw_postal(
-    ctx: &mut Ctx,
+fn draw_postal<S: Surface>(
+    ctx: &mut Ctx<S>,
     symbol: &postal::PostalSymbol,
     kind: postal::PostalKind,
     at: Place,
@@ -276,9 +276,9 @@ fn draw_postal(
         return;
     }
     let baseline = if above { ip.digit_height } else { height as f32 + gap + ip.digit_height };
-    ctx.content.save_state();
-    ctx.content.transform(matrix);
-    ctx.content.set_fill_gray(ctx.ink);
+    ctx.surface.save();
+    ctx.surface.transform(matrix);
+    ctx.surface.set_fill(ctx.ink);
     if imb {
         let mut x = 0.0;
         for group in hri.split(' ') {
@@ -289,21 +289,21 @@ fn draw_postal(
         let text_w = hri.len() as f32 * ip.size_x * text::char_advance(FontId::DejaVuMono, '0');
         text::show_text(ctx, FontId::DejaVuMono, hri, (width as f32 - text_w) / 2.0, baseline, ip.size_x, ip.size_y);
     }
-    ctx.content.restore_state();
+    ctx.surface.restore();
 }
 
 /// MaxiCode at its fixed physical size on the printhead: pointy-top hexagons plus the
 /// bullseye rings.
-fn draw_maxicode(ctx: &mut Ctx, symbol: &maxicode::MaxiCode, at: Place) {
+fn draw_maxicode<S: Surface>(ctx: &mut Ctx<S>, symbol: &maxicode::MaxiCode, at: Place) {
     let g = symbol.geometry(ctx.dpmm as f32);
     let matrix = at.matrix(g.width.ceil() as u32, g.height.ceil() as u32);
-    ctx.content.save_state();
-    ctx.content.transform(matrix);
-    ctx.content.set_fill_gray(ctx.ink);
+    ctx.surface.save();
+    ctx.surface.transform(matrix);
+    ctx.surface.set_fill(ctx.ink);
     let r = g.hex_radius;
     let (dx, dy) = (r * 0.866_025_4, r / 2.0);
     for &(cx, cy) in &g.hexagons {
-        let c = &mut ctx.content;
+        let c = &mut *ctx.surface;
         c.move_to(cx, cy - r);
         c.line_to(cx + dx, cy - dy);
         c.line_to(cx + dx, cy + dy);
@@ -312,22 +312,22 @@ fn draw_maxicode(ctx: &mut Ctx, symbol: &maxicode::MaxiCode, at: Place) {
         c.line_to(cx - dx, cy - dy);
         c.close_path();
     }
-    ctx.content.fill_nonzero();
+    ctx.surface.fill(FillRule::NonZero);
     let (cx, cy) = g.center;
     for &(outer, inner) in &g.rings {
         circle(ctx, cx, cy, outer);
         if inner > 0.0 {
             circle(ctx, cx, cy, inner);
         }
-        ctx.content.fill_even_odd();
+        ctx.surface.fill(FillRule::EvenOdd);
     }
-    ctx.content.restore_state();
+    ctx.surface.restore();
 }
 
-fn circle(ctx: &mut Ctx, cx: f32, cy: f32, r: f32) {
+fn circle<S: Surface>(ctx: &mut Ctx<S>, cx: f32, cy: f32, r: f32) {
     const K: f32 = 0.552_284_8;
     let k = r * K;
-    let c = &mut ctx.content;
+    let c = &mut *ctx.surface;
     c.move_to(cx + r, cy);
     c.cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r);
     c.cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy);
@@ -341,7 +341,6 @@ mod tests {
     use super::*;
 
     fn content(spec: SymbolSpec, data: &str) -> String {
-        let mut ctx = Ctx::new();
         let ins = DrawInstruction::DrawSymbol {
             x: 10,
             y: 20,
@@ -351,8 +350,7 @@ mod tests {
             right: false,
             spec,
         };
-        render(&mut ctx, &ins);
-        String::from_utf8(ctx.content.finish().to_vec()).unwrap()
+        crate::record::ops(&[&ins])
     }
 
     #[test]

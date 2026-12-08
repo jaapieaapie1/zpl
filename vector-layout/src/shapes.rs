@@ -3,15 +3,14 @@
 //! All geometry is filled (never stroked) so the painted area matches ZPL dot semantics
 //! exactly: borders grow inward from the outer bounds.
 
-use crate::Ctx;
-use pdf_writer::Content;
+use crate::{Ctx, FillRule, Surface};
 use zpl_parser::command::{DiagonalDirection, LineColor};
 use zpl_state_manager::DrawInstruction;
 
 /// Bezier control-point factor for approximating a quarter circle.
 const KAPPA: f32 = 0.552_284_8;
 
-pub(crate) fn render(ctx: &mut Ctx, instruction: &DrawInstruction) {
+pub(crate) fn render<S: Surface>(ctx: &mut Ctx<S>, instruction: &DrawInstruction) {
     match *instruction {
         DrawInstruction::DrawBox { x, y, width, height, thickness, color, rounding } => {
             draw_box(ctx, x, y, width, height, thickness, color, rounding)
@@ -29,15 +28,15 @@ pub(crate) fn render(ctx: &mut Ctx, instruction: &DrawInstruction) {
     }
 }
 
-/// Begin a painted element: save state and pick the fill (`Ctx::gray` handles ^FR).
-fn begin(ctx: &mut Ctx, color: LineColor) {
-    let gray = ctx.gray(color);
-    ctx.content.save_state();
-    ctx.content.set_fill_gray(gray);
+/// Begin a painted element: save state and pick the fill (`Ctx::color` handles ^FR).
+fn begin<S: Surface>(ctx: &mut Ctx<S>, color: LineColor) {
+    let color = ctx.color(color);
+    ctx.surface.save();
+    ctx.surface.set_fill(color);
 }
 
 /// Append a (possibly rounded) rectangle subpath.
-fn rounded_rect(c: &mut Content, x: f32, y: f32, w: f32, h: f32, r: f32) {
+fn rounded_rect<S: Surface>(c: &mut S, x: f32, y: f32, w: f32, h: f32, r: f32) {
     let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
     if r <= 0.0 {
         c.rect(x, y, w, h);
@@ -58,7 +57,7 @@ fn rounded_rect(c: &mut Content, x: f32, y: f32, w: f32, h: f32, r: f32) {
 }
 
 /// Append a full-ellipse subpath (four Bezier arcs) with radii `rx`, `ry`.
-fn ellipse(c: &mut Content, cx: f32, cy: f32, rx: f32, ry: f32) {
+fn ellipse<S: Surface>(c: &mut S, cx: f32, cy: f32, rx: f32, ry: f32) {
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     c.move_to(cx + rx, cy);
     c.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
@@ -69,8 +68,8 @@ fn ellipse(c: &mut Content, cx: f32, cy: f32, rx: f32, ry: f32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_box(
-    ctx: &mut Ctx,
+fn draw_box<S: Surface>(
+    ctx: &mut Ctx<S>,
     x: u32,
     y: u32,
     width: u32,
@@ -92,17 +91,17 @@ fn draw_box(
     let radius = rounding.min(8) as f32 / 8.0 * short / 2.0;
 
     begin(ctx, color);
-    rounded_rect(&mut ctx.content, x, y, w, h, radius);
+    rounded_rect(ctx.surface, x, y, w, h, radius);
     if 2.0 * t < short {
         let inner_r = (radius - t).max(0.0);
-        rounded_rect(&mut ctx.content, x + t, y + t, w - 2.0 * t, h - 2.0 * t, inner_r);
+        rounded_rect(ctx.surface, x + t, y + t, w - 2.0 * t, h - 2.0 * t, inner_r);
     }
-    ctx.content.fill_even_odd();
-    ctx.content.restore_state();
+    ctx.surface.fill(FillRule::EvenOdd);
+    ctx.surface.restore();
 }
 
 /// ^GC / ^GE: an ellipse ring `thickness` dots wide inside the `width` x `height` box.
-fn draw_ellipse(ctx: &mut Ctx, x: u32, y: u32, width: u32, height: u32, thickness: u32, color: LineColor) {
+fn draw_ellipse<S: Surface>(ctx: &mut Ctx<S>, x: u32, y: u32, width: u32, height: u32, thickness: u32, color: LineColor) {
     if width == 0 || height == 0 || thickness == 0 {
         return;
     }
@@ -111,12 +110,12 @@ fn draw_ellipse(ctx: &mut Ctx, x: u32, y: u32, width: u32, height: u32, thicknes
     let t = thickness as f32;
 
     begin(ctx, color);
-    ellipse(&mut ctx.content, cx, cy, rx, ry);
+    ellipse(ctx.surface, cx, cy, rx, ry);
     if t < rx && t < ry {
-        ellipse(&mut ctx.content, cx, cy, rx - t, ry - t);
+        ellipse(ctx.surface, cx, cy, rx - t, ry - t);
     }
-    ctx.content.fill_even_odd();
-    ctx.content.restore_state();
+    ctx.surface.fill(FillRule::EvenOdd);
+    ctx.surface.restore();
 }
 
 /// Corner points of a ^GD parallelogram: the line's left edge runs corner to corner of the
@@ -143,8 +142,8 @@ pub(crate) fn diagonal_points(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_diagonal(
-    ctx: &mut Ctx,
+fn draw_diagonal<S: Surface>(
+    ctx: &mut Ctx<S>,
     x: u32,
     y: u32,
     width: u32,
@@ -158,29 +157,22 @@ fn draw_diagonal(
     }
     let pts = diagonal_points(x, y, width, height, thickness, direction);
     begin(ctx, color);
-    let c = &mut ctx.content;
+    let c = &mut *ctx.surface;
     c.move_to(pts[0].0, pts[0].1);
     for &(px, py) in &pts[1..] {
         c.line_to(px, py);
     }
     c.close_path();
-    c.fill_nonzero();
-    ctx.content.restore_state();
+    c.fill(FillRule::NonZero);
+    ctx.surface.restore();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    
-    fn ctx() -> Ctx {
-        Ctx::new()
-    }
 
     fn ops(instruction: DrawInstruction) -> (String, bool) {
-        let mut c = ctx();
-        crate::render_instruction(&mut c, &instruction);
-        let used = c.uses_difference;
-        (String::from_utf8(c.content.finish().to_vec()).unwrap(), used)
+        crate::record::record(|ctx| crate::draw(ctx, &instruction))
     }
 
     fn gb(w: u32, h: u32, t: u32, rounding: u32, reverse: bool, color: LineColor) -> DrawInstruction {
@@ -223,10 +215,9 @@ mod tests {
     fn reverse_box_uses_difference() {
         let (s, diff) = ops(gb(100, 50, 50, 0, true, LineColor::Black));
         assert!(diff);
-        assert!(s.contains("/GsDiff gs"));
         assert!(s.contains("1 g"));
-        assert!(s.starts_with("q"));
-        assert!(s.trim_end().ends_with("Q"));
+        assert!(s.starts_with("reverse\nq"));
+        assert!(s.trim_end().ends_with("Q\nendreverse"));
     }
 
     #[test]

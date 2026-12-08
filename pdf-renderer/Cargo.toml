@@ -6,17 +6,11 @@ edition.workspace = true
 [dependencies]
 zpl-state-manager = { path = "../zpl-state-manager" }
 zpl-parser = { path = "../zpl-parser" }
-zpl-symbols = { path = "../zpl-symbols" }
-png-renderer = { path = "../png-renderer" }
+vector-layout = { path = "../vector-layout" }
 pdf-writer = "0.15"
 ttf-parser = "0.25"
 miniz_oxide = "0.8"
 subsetter = { version = "0.2", default-features = false }
-# ^PA advanced text layout: OpenType shaping and Unicode bidi.
-rustybuzz = "0.20.1"
-unicode-bidi = "0.3.18"
-unicode-script = "0.5.8"
-unicode-bidi-mirroring = "0.4.0"
 
 [[bench]]
 name = "render"

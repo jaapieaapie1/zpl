@@ -10,7 +10,8 @@ vector-layout = { path = "../vector-layout" }
 pdf-writer = "0.15"
 ttf-parser = "0.25"
 miniz_oxide = "0.8"
-subsetter = { version = "0.2", default-features = false }
+# Exact: fonts.rs rewrites the charset of the CID-keyed CFF this version writes.
+subsetter = { version = "=0.2.6", default-features = false }
 
 [[bench]]
 name = "render"

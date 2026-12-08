@@ -1,21 +1,34 @@
 //! Font embedding: Type0/CIDFontType0|2 fonts with Identity-H encoding and ToUnicode CMaps.
 //!
-//! Fonts are subset to the glyphs actually used (via `subsetter`), which keeps both the file
-//! size and the deflate time small. The subsetter renumbers glyphs consecutively and gives
-//! CFF fonts an identity GID -> CID charset, so text is shown with 2-byte codes that are the
-//! *remapped* glyph IDs: for TrueType `/CIDToGIDMap /Identity` maps CID == GID, and for CFF
-//! the CIDs address the subset's glyphs directly.
+//! Text is shown with 2-byte codes that are CIDs. Downloaded fonts are subset to the glyphs
+//! actually used (via `subsetter`), which keeps both the file size and the deflate time
+//! small. The subsetter renumbers glyphs consecutively and gives CFF fonts an identity
+//! GID -> CID charset, so their CIDs are the *remapped* glyph IDs: for TrueType
+//! `/CIDToGIDMap /Identity` maps CID == GID, and for CFF the CIDs address the subset's
+//! glyphs directly.
+//!
+//! Built-in fonts instead embed a fixed [`Superset`], subset and deflated once per process:
+//! subsetting and deflating were most of the cost of a render. It comes in two levels,
+//! printable ASCII and Western/Central European text, and a document embeds the smaller
+//! one that covers it. Its glyphs have fixed CIDs, so codes can be written before the
+//! document's glyph set is known. A document that shows other glyphs of the font (or a
+//! superset glyph for other text, which changes ToUnicode) gives them CIDs after the
+//! superset's and gets an exact subset of its own, which keeps those CIDs: through a
+//! CIDToGIDMap for TrueType, and a rewritten charset for CFF.
 //!
 //! The faces themselves, built in or downloaded by the label, come from
 //! [`vector_layout::Fonts`].
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::sync::OnceLock;
 
 use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap};
 use pdf_writer::{Filter, Finish, Name, Pdf, Rect, Ref, Str};
 use subsetter::GlyphRemapper;
 use ttf_parser::{Face, GlyphId, RawFace, Tag};
-use vector_layout::{FontId, FontKey, Fonts};
+use vector_layout::{BUILTIN_FONTS, FontId, FontKey, Fonts};
 
 /// Page resource name of a built-in font.
 fn resource_name(id: FontId) -> Name<'static> {
@@ -98,38 +111,67 @@ pub(crate) struct UsedFonts {
 
 /// Glyphs used from one font.
 pub(crate) struct UsedGlyphs {
-    /// Original GID -> subset GID.
+    /// The built-in font's superset, which numbers its glyphs' CIDs; `None` for downloaded fonts.
+    superset: Option<&'static Superset>,
+    /// Original GID -> subset GID for downloaded fonts. For built-in fonts, the glyphs
+    /// outside the superset, whose CIDs follow the superset's.
     remapper: GlyphRemapper,
-    /// Subset GID -> (original GID, the text it represents for ToUnicode).
+    /// CID -> (original GID, the text it represents for ToUnicode).
     glyphs: BTreeMap<u16, (u16, String)>,
-}
-
-impl Default for UsedGlyphs {
-    fn default() -> Self {
-        // .notdef always maps to 0.
-        Self { remapper: GlyphRemapper::new(), glyphs: BTreeMap::from([(0, (0, String::new()))]) }
-    }
+    /// The document needs more than the superset: a glyph outside it, or a superset glyph
+    /// first shown for other text than the superset's ToUnicode gives it.
+    outside: bool,
+    /// Largest superset CID shown, which picks the superset level.
+    top: u16,
 }
 
 impl UsedGlyphs {
+    fn new(key: FontKey) -> Self {
+        let superset = match key {
+            FontKey::Builtin(id) => Some(Superset::of(id)),
+            FontKey::Custom(_) => None,
+        };
+        // .notdef always maps to 0.
+        Self { superset, remapper: GlyphRemapper::new(), glyphs: BTreeMap::from([(0, (0, String::new()))]), outside: false, top: 0 }
+    }
+
     /// Records glyph `gid` standing for `text` (the source characters of its cluster, for
-    /// ToUnicode; empty for none) and returns its 2-byte subset code. Glyph IDs need not be
+    /// ToUnicode; empty for none) and returns its 2-byte CID. Glyph IDs need not be
     /// reachable through the cmap (contextual forms, ligatures).
     pub(crate) fn add(&mut self, text: &str, gid: u16) -> u16 {
-        let cid = self.remapper.remap(gid);
-        self.glyphs.entry(cid).or_insert_with(|| (gid, if gid == 0 { String::new() } else { text.to_owned() }));
+        let text = if gid == 0 { "" } else { text };
+        let (cid, covered) = match self.superset {
+            None => (self.remapper.remap(gid), true),
+            Some(set) => match set.cid(gid) {
+                Some(cid) => {
+                    self.top = self.top.max(cid);
+                    (cid, set.shows(cid, text))
+                }
+                None => (set.glyphs.len() as u16 - 1 + self.remapper.remap(gid), false),
+            },
+        };
+        if let Entry::Vacant(entry) = self.glyphs.entry(cid) {
+            self.outside |= !covered;
+            entry.insert((gid, text.to_owned()));
+        }
         cid
+    }
+
+    /// The prebuilt superset and the smallest level of it that covers every glyph and its text.
+    fn superset_hit(&self) -> Option<(&'static Superset, usize)> {
+        let set = self.superset.filter(|_| !self.outside)?;
+        Some((set, set.levels.iter().position(|&n| usize::from(self.top) < n)?))
     }
 }
 
 impl UsedFonts {
     /// The glyphs used from `key` so far.
     pub fn of(&mut self, key: FontKey) -> &mut UsedGlyphs {
-        self.used.entry(key).or_default()
+        self.used.entry(key).or_insert_with(|| UsedGlyphs::new(key))
     }
 
     /// Records the glyphs needed to show `text` in `font`. Returns the font's resource
-    /// name and the subset glyph IDs (2-byte CIDs) in display order.
+    /// name and the CIDs in display order.
     #[cfg(test)]
     pub fn use_glyphs(&mut self, font: FontId, text: &str) -> (Name<'static>, Vec<u16>) {
         let used = self.of(font.into());
@@ -138,8 +180,9 @@ impl UsedFonts {
     }
 
     /// Subsets and deflates the program of every used font (the bulk of the document's
-    /// cost) while `main` runs. With `parallel`, each font gets its own scoped thread;
-    /// otherwise everything runs on the calling thread. Programs are in `write` order.
+    /// cost, unless the built-in fonts' prebuilt supersets cover it) while `main` runs.
+    /// With `parallel`, each font gets its own scoped thread; otherwise everything runs on
+    /// the calling thread. Programs are in `write` order.
     pub fn build_programs<R: Send>(&self, fonts: &Fonts, parallel: bool, main: impl FnOnce() -> R) -> (Vec<FontProgram>, R) {
         if !parallel {
             let result = main();
@@ -172,57 +215,270 @@ impl UsedFonts {
     }
 }
 
-/// A subset font program, deflated and ready to embed.
-pub(crate) struct FontProgram {
+/// The glyphs a built-in font embeds whenever a document's text stays within them. The
+/// first level is .notdef, the glyphs of printable ASCII and the minus sign that hyphens
+/// print as (see `png_renderer::dashes`); that covers ASCII text even in a font lacking
+/// some ASCII character, which then prints from a fallback font or as a space. The second
+/// adds Latin-1, Latin Extended-A and the rest of Windows-1252, for European addresses.
+pub(crate) struct Superset {
+    font: FontId,
+    /// GID -> CID + 1, 0 for glyphs outside the superset.
+    cids: Box<[u16]>,
+    /// CID -> (GID, the character it shows; unused for .notdef).
+    glyphs: Vec<(u16, char)>,
+    /// Number of glyphs of each level; each level's CIDs come first in the next.
+    levels: [usize; 2],
+    programs: [OnceLock<SupersetProgram>; 2],
+}
+
+/// The second level's characters beyond Latin-1 and Latin Extended-A: the rest of
+/// Windows-1252 and the spacing accents of Latin-2.
+const CP1252: &str = "ƒˆˇ˘˙˛˜˝–—‘’‚“”„†‡•…‰‹›€™";
+
+/// A superset's embedded streams, deflated.
+struct SupersetProgram {
     data: Vec<u8>,
+    raw_len: usize,
+    cmap: Vec<u8>,
+}
+
+impl Superset {
+    /// Built once per process; the program only when a document is covered by it.
+    fn of(id: FontId) -> &'static Superset {
+        static SUPERSETS: [OnceLock<Superset>; BUILTIN_FONTS] = [const { OnceLock::new() }; BUILTIN_FONTS];
+        SUPERSETS[id as usize].get_or_init(|| {
+            let mut glyphs = vec![(0, '\0')];
+            let mut cids = vec![0u16; id.face().number_of_glyphs() as usize].into_boxed_slice();
+            let mut add = |glyphs: &mut Vec<(u16, char)>, ch: char| {
+                let gid = id.glyph(ch);
+                if gid != 0 && cids[gid as usize] == 0 {
+                    glyphs.push((gid, ch));
+                    cids[gid as usize] = glyphs.len() as u16;
+                }
+            };
+            (' '..='~').chain(['\u{2212}']).for_each(|ch| add(&mut glyphs, ch));
+            let ascii = glyphs.len();
+            ('\u{a0}'..='\u{17f}').chain(CP1252.chars()).for_each(|ch| add(&mut glyphs, ch));
+            let levels = [ascii, glyphs.len()];
+            Superset { font: id, cids, glyphs, levels, programs: [const { OnceLock::new() }; 2] }
+        })
+    }
+
+    fn cid(&self, gid: u16) -> Option<u16> {
+        match self.cids.get(gid as usize) {
+            _ if gid == 0 => Some(0),
+            Some(&c) if c != 0 => Some(c - 1),
+            _ => None,
+        }
+    }
+
+    /// Whether `text` is the ToUnicode text of superset glyph `cid`.
+    fn shows(&self, cid: u16, text: &str) -> bool {
+        match self.glyphs[cid as usize] {
+            (0, _) => text.is_empty(),
+            (_, ch) => text.len() == ch.len_utf8() && text.starts_with(ch),
+        }
+    }
+
+    /// The glyphs of `level`, in CID order.
+    fn level(&self, level: usize) -> &[(u16, char)] {
+        &self.glyphs[..self.levels[level]]
+    }
+
+    fn program(&self, level: usize) -> &SupersetProgram {
+        self.programs[level].get_or_init(|| {
+            let face = self.font.face();
+            // Subset GIDs in CID order: CID == GID.
+            let remapper = GlyphRemapper::new_from_glyphs(&self.level(level).iter().map(|g| g.0).collect::<Vec<_>>());
+            let raw = subset_program(self.font.data(), &remapper, is_cff(face)).expect("built-in font must subset");
+            let mut cmap = UnicodeCmap::new(
+                Name(b"Custom"),
+                SystemInfo { registry: Str(b"Adobe"), ordering: Str(b"UCS"), supplement: 0 },
+            );
+            for (cid, &(_, ch)) in self.level(level).iter().enumerate().skip(1) {
+                cmap.pair(cid as u16, ch);
+            }
+            // Deflated once, so as small as miniz makes it rather than as fast.
+            let best = |data: &[u8]| miniz_oxide::deflate::compress_to_vec_zlib(data, 10);
+            SupersetProgram { data: best(&raw), raw_len: raw.len(), cmap: best(&cmap.finish()) }
+        })
+    }
+}
+
+fn is_cff(face: &Face) -> bool {
+    face.raw_face().table(Tag::from_bytes(b"CFF ")).is_some()
+}
+
+/// Subset of `data` to `remapper`'s glyphs, as the bytes to embed: the bare (now
+/// CID-keyed) CFF table for CFF outlines, else the TrueType file.
+fn subset_program(data: &[u8], remapper: &GlyphRemapper, cff: bool) -> Result<Vec<u8>, subsetter::Error> {
+    let subset = subsetter::subset(data, 0, remapper)?;
+    if !cff {
+        return Ok(subset);
+    }
+    let raw = RawFace::parse(&subset, 0).expect("subset font must parse");
+    Ok(raw.table(Tag::from_bytes(b"CFF ")).expect("subset keeps CFF table").to_vec())
+}
+
+/// Replaces the identity charset of `cff`, a CID-keyed CFF table written by `subsetter`,
+/// with one giving GIDs 1.. the CIDs `cids`, so that a subset can keep CIDs fixed before it
+/// was made. The new charset is appended and the Top DICT's 5-byte charset offset pointed
+/// at it, which moves nothing else. GIDs beyond `cids` get unused CIDs after the largest.
+fn set_cff_charset(cff: &mut Vec<u8>, cids: impl Iterator<Item = u16>) -> Option<()> {
+    /// (start, end) of the first item of the non-empty INDEX at `at`, and the INDEX's end.
+    fn first(d: &[u8], at: usize) -> Option<(usize, usize, usize)> {
+        let count = u16::from_be_bytes(d.get(at..at + 2)?.try_into().ok()?) as usize;
+        let size = *d.get(at + 2)? as usize;
+        let off = |k: usize| -> Option<usize> {
+            let p = at + 3 + k * size;
+            Some(d.get(p..p + size)?.iter().fold(0, |v, &b| v << 8 | b as usize))
+        };
+        let base = (at + 3 + (count + 1) * size).checked_sub(1)?;
+        (count > 0).then_some((base + off(0)?, base + off(1)?, base + off(count)?))
+    }
+    // Header, Name INDEX, then the Top DICT INDEX with the one font's dict.
+    let names_end = first(cff, *cff.get(2)? as usize)?.2;
+    let (start, end, _) = first(cff, names_end)?;
+    let (mut charset, mut char_strings) = (None, None);
+    let (mut i, mut operand) = (start, start);
+    while i < end {
+        let b = cff[i];
+        match b {
+            12 => i += 2,
+            0..=21 => {
+                if cff[operand] == 29 && i == operand + 5 {
+                    match b {
+                        15 => charset = Some(operand + 1),
+                        17 => char_strings = Some(i32::from_be_bytes(cff[operand + 1..i].try_into().ok()?) as usize),
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            28 => i += 3,
+            29 => i += 5,
+            30 => {
+                i += 1;
+                while cff.get(i).is_some_and(|n| n & 0xf != 0xf && n >> 4 != 0xf) {
+                    i += 1;
+                }
+                i += 1;
+            }
+            32..=246 => i += 1,
+            247..=254 => i += 2,
+            _ => return None,
+        }
+        if b <= 21 {
+            operand = i;
+        }
+    }
+    let glyphs = u16::from_be_bytes(cff.get(char_strings?..char_strings? + 2)?.try_into().ok()?);
+    let at = charset?;
+    let new = i32::try_from(cff.len()).ok()?.to_be_bytes();
+    cff[at..at + 4].copy_from_slice(&new);
+    cff.push(0);
+    let mut cids: Vec<u16> = cids.collect();
+    let mut next = cids.iter().max().map_or(1, |&c| c + 1);
+    while cids.len() + 1 < glyphs as usize {
+        cids.push(next);
+        next += 1;
+    }
+    cids.truncate((glyphs as usize).saturating_sub(1));
+    cff.extend(cids.iter().flat_map(|c| c.to_be_bytes()));
+    Some(())
+}
+
+/// The program of `set`'s whole superset then `used`'s glyphs outside it, whose CIDs follow,
+/// so that CID == GID.
+fn extended_superset(set: &Superset, used: &UsedGlyphs) -> Vec<u8> {
+    let outside = used.glyphs.range(set.glyphs.len() as u16..).map(|(_, g)| g.0);
+    let remapper = GlyphRemapper::new_from_glyphs(&set.glyphs.iter().map(|g| g.0).chain(outside).collect::<Vec<_>>());
+    subset_program(set.font.data(), &remapper, is_cff(set.font.face())).expect("built-in font must subset")
+}
+
+/// CIDToGIDMap stream data mapping each of `glyphs`' CIDs to `gid(original GID)`.
+fn cid_to_gid_map(glyphs: &BTreeMap<u16, (u16, String)>, mut gid: impl FnMut(u16) -> u16) -> Vec<u8> {
+    let max = glyphs.keys().next_back().copied().unwrap_or(0) as usize;
+    let mut map = vec![0u8; (max + 1) * 2];
+    for (&cid, &(orig, _)) in glyphs {
+        map[cid as usize * 2..cid as usize * 2 + 2].copy_from_slice(&gid(orig).to_be_bytes());
+    }
+    crate::compress(&map)
+}
+
+/// A font program, deflated and ready to embed.
+pub(crate) struct FontProgram {
+    data: Cow<'static, [u8]>,
     /// Bare CFF table (FontFile3 /CIDFontType0C) rather than a TrueType file (FontFile2).
     cff: bool,
     /// Uncompressed length (TrueType /Length1).
     raw_len: usize,
-    /// Deflated CIDToGIDMap stream when the whole (unsubset) TrueType font is embedded
-    /// because subsetting failed; `None` means `/Identity`.
+    /// Deflated CIDToGIDMap stream when the CIDs are not the program's GIDs; `None` means
+    /// `/Identity`.
     cid_to_gid: Option<Vec<u8>>,
+    /// Set when this is a level of a built-in font's prebuilt superset.
+    superset: Option<(&'static Superset, usize)>,
 }
 
 impl FontProgram {
     fn build(fonts: &Fonts, key: FontKey, used: &UsedGlyphs) -> Self {
         let data = fonts.data(key);
-        // CFF outlines: embed the bare (now CID-keyed) CFF table.
-        let is_cff = fonts.face(key).raw_face().table(Tag::from_bytes(b"CFF ")).is_some();
-        let subset = match subsetter::subset(data, 0, &used.remapper) {
-            Ok(subset) => subset,
-            Err(_) if !is_cff => {
-                // Only reachable for downloaded TrueType fonts: embed them whole and map
-                // the subset IDs used in the content stream back to the original glyphs.
-                let max = used.glyphs.keys().next_back().copied().unwrap_or(0) as usize;
-                let mut map = vec![0u8; (max + 1) * 2];
-                for (&cid, &(gid, _)) in &used.glyphs {
-                    map[cid as usize * 2..cid as usize * 2 + 2].copy_from_slice(&gid.to_be_bytes());
+        let cff = is_cff(fonts.face(key));
+        if let Some((set, level)) = used.superset_hit() {
+            let program = set.program(level);
+            return FontProgram {
+                data: Cow::Borrowed(&program.data),
+                cff,
+                raw_len: program.raw_len,
+                cid_to_gid: None,
+                superset: Some((set, level)),
+            };
+        }
+        let built = |program: Vec<u8>, cid_to_gid| FontProgram {
+            data: Cow::Owned(crate::compress(&program)),
+            cff,
+            raw_len: program.len(),
+            cid_to_gid,
+            superset: None,
+        };
+        match used.superset {
+            // An exact subset, whose GIDs the CIDs are mapped to: by a CIDToGIDMap for
+            // TrueType and by a rewritten charset for CFF. Should the charset not take, the
+            // whole superset then the glyphs outside it, whose CIDs follow: CID == GID.
+            Some(set) => {
+                let remapper = GlyphRemapper::new_from_glyphs(&used.glyphs.values().map(|g| g.0).collect::<Vec<_>>());
+                let mut program = subset_program(data, &remapper, cff).expect("built-in font must subset");
+                if !cff {
+                    let map = cid_to_gid_map(&used.glyphs, |gid| remapper.get(gid).expect("glyph is in the subset"));
+                    return built(program, Some(map));
                 }
-                return FontProgram {
-                    data: crate::compress(data),
-                    cff: false,
-                    raw_len: data.len(),
-                    cid_to_gid: Some(crate::compress(&map)),
-                };
+                if set_cff_charset(&mut program, used.glyphs.keys().skip(1).copied()).is_some() {
+                    return built(program, None);
+                }
+                built(extended_superset(set, used), None)
             }
-            Err(e) => panic!("font must subset (custom CFF fonts are trial-subset on registration): {e:?}"),
-        };
-        let program = if is_cff {
-            let raw = RawFace::parse(&subset, 0).expect("subset font must parse");
-            raw.table(Tag::from_bytes(b"CFF ")).expect("subset keeps CFF table")
-        } else {
-            &subset
-        };
-        FontProgram { data: crate::compress(program), cff: is_cff, raw_len: program.len(), cid_to_gid: None }
+            None => match subset_program(data, &used.remapper, cff) {
+                Ok(program) => built(program, None),
+                // Only reachable for downloaded TrueType fonts: embed them whole and map the
+                // subset IDs used in the content stream back to the original glyphs.
+                Err(_) if !cff => FontProgram {
+                    data: Cow::Owned(crate::compress(data)),
+                    cff,
+                    raw_len: data.len(),
+                    cid_to_gid: Some(cid_to_gid_map(&used.glyphs, |gid| gid)),
+                    superset: None,
+                },
+                Err(e) => panic!("font must subset (custom CFF fonts are trial-subset on registration): {e:?}"),
+            },
+        }
     }
 }
 
 /// Six-uppercase-letter subset tag (PDF 32000 9.6.4), derived from the glyph set.
-fn subset_tag<'a>(gids: impl Iterator<Item = &'a u16>) -> String {
-    // FNV-1a over the glyph IDs.
+fn subset_tag(glyphs: &[(u16, u16)]) -> String {
+    // FNV-1a over the CIDs, then the glyph IDs.
     let mut hash: u64 = 0xcbf29ce484222325;
-    for gid in gids {
+    for gid in glyphs.iter().map(|g| g.0).chain(glyphs.iter().map(|g| g.1)) {
         for byte in gid.to_be_bytes() {
             hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
         }
@@ -231,7 +487,11 @@ fn subset_tag<'a>(gids: impl Iterator<Item = &'a u16>) -> String {
 }
 
 fn write_font(pdf: &mut Pdf, alloc: &mut Ref, face: &Face, name: &str, used: &UsedGlyphs, program: FontProgram) -> Ref {
-    let glyphs = &used.glyphs;
+    // (CID, original GID) of every glyph the program is shown with.
+    let glyphs: Vec<(u16, u16)> = match program.superset {
+        Some((set, level)) => set.level(level).iter().enumerate().map(|(cid, &(gid, _))| (cid as u16, gid)).collect(),
+        None => used.glyphs.iter().map(|(&cid, &(gid, _))| (cid, gid)).collect(),
+    };
     let type0_id = alloc.bump();
     let cid_id = alloc.bump();
     let descriptor_id = alloc.bump();
@@ -241,7 +501,7 @@ fn write_font(pdf: &mut Pdf, alloc: &mut Ref, face: &Face, name: &str, used: &Us
 
     let upem = face.units_per_em() as f32;
     let to_pdf = |v: f32| v * 1000.0 / upem;
-    let base_font = format!("{}+{}", subset_tag(glyphs.keys().chain(glyphs.values().map(|(gid, _)| gid))), name);
+    let base_font = format!("{}+{}", subset_tag(&glyphs), name);
 
     let cff = program.cff;
 
@@ -254,7 +514,6 @@ fn write_font(pdf: &mut Pdf, alloc: &mut Ref, face: &Face, name: &str, used: &Us
 
     // Descendant CIDFont.
     let advance = |gid: u16| to_pdf(face.glyph_hor_advance(GlyphId(gid)).unwrap_or(0) as f32);
-    let cid_advance = |cid: u16| advance(glyphs.get(&cid).map_or(0, |&(gid, _)| gid));
     let mut cid = pdf.cid_font(cid_id);
     cid.subtype(if cff { CidFontType::Type0 } else { CidFontType::Type2 });
     cid.base_font(Name(base_font.as_bytes()));
@@ -263,16 +522,15 @@ fn write_font(pdf: &mut Pdf, alloc: &mut Ref, face: &Face, name: &str, used: &Us
     cid.default_width(advance(0));
     {
         let mut widths = cid.widths();
-        // Group consecutive glyph IDs into runs.
-        let gids: Vec<u16> = glyphs.keys().copied().collect();
+        // Group consecutive CIDs into runs.
         let mut i = 0;
-        while i < gids.len() {
-            let start = gids[i];
+        while i < glyphs.len() {
+            let start = glyphs[i].0;
             let mut end = i + 1;
-            while end < gids.len() && gids[end] == gids[end - 1] + 1 {
+            while end < glyphs.len() && glyphs[end].0 == glyphs[end - 1].0 + 1 {
                 end += 1;
             }
-            widths.consecutive(start, gids[i..end].iter().map(|&c| cid_advance(c)));
+            widths.consecutive(start, glyphs[i..end].iter().map(|&(_, gid)| advance(gid)));
             i = end;
         }
     }
@@ -350,17 +608,155 @@ fn write_font(pdf: &mut Pdf, alloc: &mut Ref, face: &Face, name: &str, used: &Us
     }
 
     // ToUnicode CMap.
-    let mut cmap = UnicodeCmap::new(
-        Name(b"Custom"),
-        SystemInfo { registry: Str(b"Adobe"), ordering: Str(b"UCS"), supplement: 0 },
-    );
-    for (&cid, (_, text)) in glyphs {
-        if !text.is_empty() {
-            cmap.pair_with_multiple(cid, text.chars());
+    let cmap_data = match program.superset {
+        Some((set, level)) => Cow::Borrowed(&set.program(level).cmap[..]),
+        None => {
+            let mut cmap = UnicodeCmap::new(
+                Name(b"Custom"),
+                SystemInfo { registry: Str(b"Adobe"), ordering: Str(b"UCS"), supplement: 0 },
+            );
+            for (&cid, (_, text)) in &used.glyphs {
+                if !text.is_empty() {
+                    cmap.pair_with_multiple(cid, text.chars());
+                }
+            }
+            Cow::Owned(crate::compress(&cmap.finish()))
         }
-    }
-    let cmap_data = crate::compress(&cmap.finish());
+    };
     pdf.cmap(cmap_id, &cmap_data).filter(Filter::FlateDecode);
 
     type0_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [FontId; BUILTIN_FONTS] =
+        [FontId::Triumvirate, FontId::DejaVuMono, FontId::DejaVuSansBold, FontId::OcrB, FontId::OcrA, FontId::DejaVuMonoBold];
+
+    fn program(font: FontId, text: &str) -> (UsedFonts, FontProgram) {
+        let mut used = UsedFonts::default();
+        used.use_glyphs(font, text);
+        let (mut programs, ()) = used.build_programs(&Fonts::default(), false, || ());
+        (used, programs.remove(0))
+    }
+
+    struct Sink;
+    impl ttf_parser::OutlineBuilder for Sink {
+        fn move_to(&mut self, _: f32, _: f32) {}
+        fn line_to(&mut self, _: f32, _: f32) {}
+        fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
+        fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+        fn close(&mut self) {}
+    }
+
+    /// Asserts that every CID `used` handed out for `font` shows its original glyph in `program`.
+    fn assert_cids_show_their_glyphs(font: FontId, used: &UsedFonts, program: &FontProgram) {
+        let inflate = |data: &[u8]| miniz_oxide::inflate::decompress_to_vec_zlib(data).unwrap();
+        let data = inflate(&program.data);
+        let map = program.cid_to_gid.as_deref().map(inflate);
+        for (&cid, &(gid, _)) in &used.used[&FontKey::Builtin(font)].glyphs {
+            let shown = if program.cff {
+                let table = ttf_parser::cff::Table::parse(&data).unwrap();
+                let sub = (0..table.number_of_glyphs())
+                    .find(|&g| table.glyph_cid(GlyphId(g)) == Some(cid))
+                    .unwrap_or_else(|| panic!("{font:?}: CID {cid} not in the charset"));
+                table.outline(GlyphId(sub), &mut Sink).ok()
+            } else {
+                let sub = map.as_ref().map_or(cid, |m| u16::from_be_bytes([m[cid as usize * 2], m[cid as usize * 2 + 1]]));
+                Face::parse(&data, 0).unwrap().glyph_bounding_box(GlyphId(sub))
+            };
+            assert_eq!(shown, font.face().glyph_bounding_box(GlyphId(gid)), "{font:?}: CID {cid} (GID {gid})");
+        }
+    }
+
+    #[test]
+    fn ascii_text_shares_the_prebuilt_superset() {
+        for font in ALL {
+            let (used, a) = program(font, "Hello-123\u{2212}");
+            let (_, b) = program(font, "~{|}");
+            assert!(a.superset.is_some() && a.cid_to_gid.is_none(), "{font:?}");
+            assert!(std::ptr::eq(a.data.as_ref(), b.data.as_ref()), "{font:?}: one program per process");
+            assert_cids_show_their_glyphs(font, &used, &a);
+        }
+        // Fixed CIDs, whatever order the glyphs are first shown in.
+        let ab = UsedFonts::default().use_glyphs(FontId::Triumvirate, "AB").1;
+        let ba = UsedFonts::default().use_glyphs(FontId::Triumvirate, "BA").1;
+        assert_eq!(ab, [ba[1], ba[0]]);
+    }
+
+    #[test]
+    fn european_text_shares_the_second_level() {
+        for (font, text) in [
+            (FontId::Triumvirate, "AéB€"),
+            (FontId::OcrB, "AäB"),
+            (FontId::DejaVuMono, "AéBłŒ€"),
+            (FontId::DejaVuSansBold, "ŻółćA"),
+            (FontId::OcrA, "AÄ"),
+            (FontId::DejaVuMonoBold, "Aß"),
+        ] {
+            let (used, european) = program(font, text);
+            assert!(matches!(european.superset, Some((_, 1))), "{font:?}");
+            assert_eq!(used.used[&FontKey::Builtin(font)].glyphs.len(), text.chars().count() + 1, "{font:?} lacks some of {text}");
+            assert_cids_show_their_glyphs(font, &used, &european);
+            let (_, ascii) = program(font, "AB");
+            assert!(matches!(ascii.superset, Some((_, 0))) && ascii.data.len() < european.data.len(), "{font:?}");
+        }
+    }
+
+    #[test]
+    fn other_glyphs_get_an_exact_subset_with_the_same_cids() {
+        let mut tested = 0;
+        for font in ALL {
+            let set = Superset::of(font);
+            let Some(other) = "ЖΩαЯ→∑".chars().find(|&c| font.glyph(c) != 0 && set.cid(font.glyph(c)).is_none()) else { continue };
+            let text = format!("Aé{other}B");
+            let (used, program) = program(font, &text);
+            assert!(program.superset.is_none(), "{font:?}");
+            assert_eq!(used.used[&FontKey::Builtin(font)].glyphs.len(), 5, "{font:?}");
+            assert_eq!(program.cid_to_gid.is_some(), !program.cff, "{font:?}");
+            assert_cids_show_their_glyphs(font, &used, &program);
+            assert!(program.data.len() < Superset::of(font).program(0).data.len(), "{font:?}: exact, not the superset plus extras");
+            tested += 1;
+        }
+        assert!(tested >= 3, "only {tested} fonts have glyphs outside the superset");
+    }
+
+    #[test]
+    fn the_extended_superset_keeps_cids_without_a_charset() {
+        for font in [FontId::Triumvirate, FontId::OcrB] {
+            let mut used = UsedFonts::default();
+            used.use_glyphs(font, "AéΩ€B");
+            let glyphs = &used.used[&FontKey::Builtin(font)];
+            let raw = extended_superset(glyphs.superset.unwrap(), glyphs);
+            let program = FontProgram { data: Cow::Owned(crate::compress(&raw)), cff: true, raw_len: raw.len(), cid_to_gid: None, superset: None };
+            assert_cids_show_their_glyphs(font, &used, &program);
+        }
+    }
+
+    #[test]
+    fn superset_glyphs_shown_for_other_text_fall_back() {
+        let mut used = UsedFonts::default();
+        let glyphs = used.of(FontId::DejaVuMono.into());
+        let a = FontId::DejaVuMono.glyph('A');
+        glyphs.add("A", a);
+        assert!(glyphs.superset_hit().is_some());
+        glyphs.add("Ä", a);
+        assert!(glyphs.superset_hit().is_some(), "the first text shown with a glyph is its ToUnicode text");
+        glyphs.add("x", FontId::DejaVuMono.glyph('-'));
+        assert!(glyphs.superset_hit().is_none());
+    }
+
+    #[test]
+    fn downloaded_fonts_are_subset_per_document() {
+        let mut fonts = Fonts::default();
+        let key = fonts.register_custom(&std::sync::Arc::new(FontId::DejaVuMono.data().to_vec())).unwrap();
+        let mut used = UsedFonts::default();
+        let glyphs = used.of(key);
+        assert!(glyphs.superset.is_none());
+        assert_eq!([glyphs.add("Z", 61), glyphs.add("A", 36)], [1, 2]);
+        let (programs, ()) = used.build_programs(&fonts, false, || ());
+        assert!(programs[0].superset.is_none() && matches!(programs[0].data, Cow::Owned(_)));
+    }
 }

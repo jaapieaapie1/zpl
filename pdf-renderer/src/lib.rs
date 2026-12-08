@@ -500,6 +500,28 @@ mod tests {
     }
 
     #[test]
+    fn tounicode_maps_superset_levels_and_extended_subsets() {
+        let cmap = |ins: DrawInstruction| -> String {
+            let pdf = PdfRenderer::new(400, 300).render(&[ins]);
+            streams(&pdf).into_iter().filter(|s| s.contains("beginbfchar")).collect::<String>().to_uppercase()
+        };
+        // ASCII text: the superset's CMap, which maps every printable ASCII glyph.
+        let ascii = cmap(font0("Hi-"));
+        for c in ["<0048>", "<0069>", "<2212>", "<007E>"] {
+            assert!(ascii.contains(c), "{c} missing in {ascii}");
+        }
+        // European text: the second level's CMap.
+        let accented = cmap(font0("Hé"));
+        for c in ["<0048>", "<00E9>", "<0142>", "<20AC>"] {
+            assert!(accented.contains(c), "{c} missing in {accented}");
+        }
+        // Other text: an extended subset, whose CMap maps only the glyphs shown.
+        let pdf = PdfRenderer::new(400, 300).render(&[font0("Hб")]);
+        let other = streams(&pdf).into_iter().find(|s| s.contains("beginbfchar") && s.to_uppercase().contains("<0431>"));
+        assert!(other.is_some_and(|c| !c.to_uppercase().contains("<007E>")), "{:?}", streams(&pdf));
+    }
+
+    #[test]
     fn writes_sample_pdf_when_requested() {
         use zpl_parser::command::Orientation;
         if let Ok(path) = std::env::var("PDF_TEXT_SAMPLE") {

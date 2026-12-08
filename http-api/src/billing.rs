@@ -16,7 +16,7 @@
 //!
 //! `ZPL_CONSOLE_URL` is the console's public address, named in error messages.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -24,17 +24,22 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use uuid::Uuid;
 
-use crate::console::{KeyEnv, RevocationList, TokenError, Verifier};
+use crate::console::{Claims, KeyEnv, RevocationList, TokenError, Verifier, LEEWAY};
 use crate::rate_limit::{Decision, RateLimiter, DEFAULT_BURST, DEFAULT_PER_SECOND};
 use crate::usage::{Publisher, Usage, DEFAULT_WINDOW};
 
 const REVOCATION_INTERVAL: Duration = Duration::from_secs(30);
+/// Verified keys remembered, so a caller's next request skips the signature check.
+const VERIFIED_CAPACITY: usize = 4096;
 /// Namespace for request ids derived from `Idempotency-Key` and the request's content,
 /// so a retried request maps to the same id and the console counts it once.
 const IDEMPOTENCY_NAMESPACE: Uuid = Uuid::from_u128(0x7a3c_51f0_9d6e_4b8a_a2f1_3e5c_7d9b_0c14);
 
 pub struct Billing {
     verifier: Verifier,
+    /// Claims of tokens that passed [`Verifier::verify`], by the token's BLAKE3. A token
+    /// only ever verifies one way, so only `exp` needs checking again.
+    verified: RwLock<HashMap<blake3::Hash, Claims>>,
     revoked: RwLock<Revoked>,
     usage: Option<Arc<Usage>>,
     rate_limit: Option<RateLimiter>,
@@ -99,7 +104,7 @@ impl Billing {
                 (None, None)
             }
         };
-        let billing = Arc::new(Billing { verifier, revoked: RwLock::default(), usage, rate_limit, console_url });
+        let billing = Arc::new(Billing { verifier, verified: RwLock::default(), revoked: RwLock::default(), usage, rate_limit, console_url });
         match (var("ZPL_CONSOLE_INTERNAL_URL"), var("ZPL_CONSOLE_TOKEN")) {
             (Some(url), Some(token)) => {
                 tokio::spawn(poll_revocations(Arc::downgrade(&billing), url, token));
@@ -121,7 +126,7 @@ impl Billing {
         rate_limit: Option<RateLimiter>,
     ) -> Arc<Billing> {
         let console_url = "https://console.test".into();
-        Arc::new(Billing { verifier, revoked: RwLock::default(), usage, rate_limit, console_url })
+        Arc::new(Billing { verifier, verified: RwLock::default(), revoked: RwLock::default(), usage, rate_limit, console_url })
     }
 
     /// Takes one request from the caller's rate limit. Gives the `RateLimit-Limit` and
@@ -170,7 +175,7 @@ impl Billing {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let claims = match self.verifier.verify(token, now) {
+        let claims = match self.verify(token, now) {
             Ok(claims) => claims,
             Err(TokenError::Expired) => {
                 return Err(unauthorized(format!("This API key has expired. Renew it at {console}/keys.")))
@@ -200,6 +205,24 @@ impl Billing {
             .and_then(|v| v.to_str().ok())
             .map(|v| v.chars().take(255).collect());
         Ok(Caller { key_id: claims.sub, org_id: claims.org, env: claims.env, idempotency_key })
+    }
+
+    fn verify(&self, token: &str, now: i64) -> Result<Claims, TokenError> {
+        let hash = blake3::hash(token.as_bytes());
+        let cached = self.verified.read().expect("verified keys lock").get(&hash).cloned();
+        if let Some(claims) = cached {
+            return match claims.exp {
+                Some(exp) if exp + LEEWAY < now => Err(TokenError::Expired),
+                _ => Ok(claims),
+            };
+        }
+        let claims = self.verifier.verify(token, now)?;
+        let mut verified = self.verified.write().expect("verified keys lock");
+        if verified.len() >= VERIFIED_CAPACITY {
+            verified.clear();
+        }
+        verified.insert(hash, claims.clone());
+        Ok(claims)
     }
 
     /// Reports a rendered request; returns the `X-Labels-Billed` value (0 for test keys).
@@ -295,5 +318,20 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("x-api-key", HeaderValue::from_static("zpl_live_y"));
         assert_eq!(api_key(&h), Some("zpl_live_y"));
+    }
+
+    #[test]
+    fn remembered_keys_still_expire() {
+        use crate::console::tests::{EXPIRED, KEYS, LIVE};
+        let billing = Billing::with_verifier(Verifier::from_config(KEYS).unwrap(), None);
+        assert!(billing.verify(EXPIRED, 900_000_000).is_ok());
+        assert_eq!(billing.verify(EXPIRED, 1_800_000_000), Err(TokenError::Expired));
+        assert_eq!(billing.verify(LIVE, 0).unwrap().sub, Uuid::from_u128(0xb));
+        assert_eq!(billing.verify(LIVE, 0).unwrap().sub, Uuid::from_u128(0xb));
+        let mut forged = LIVE.to_string();
+        forged.pop();
+        forged.push(if LIVE.ends_with('A') { 'B' } else { 'A' });
+        assert!(billing.verify(&forged, 0).is_err());
+        assert_eq!(billing.verified.read().unwrap().len(), 2);
     }
 }

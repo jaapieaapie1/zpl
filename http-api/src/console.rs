@@ -19,7 +19,7 @@ pub const ISSUER: &str = "zpl-console";
 /// RabbitMQ exchange usage is published to (fanout, durable).
 pub const USAGE_EXCHANGE: &str = "zpl.usage";
 /// Clock skew allowed when checking `exp`, in seconds.
-const LEEWAY: i64 = 60;
+pub const LEEWAY: i64 = 60;
 
 /// Billed (`live`) or free with watermarked labels (`test`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -7,9 +7,15 @@ edition.workspace = true
 zpl-state-manager = { path = "../zpl-state-manager" }
 vector-layout = { path = "../vector-layout" }
 ttf-parser = "0.25"
-# ^GF bitmaps become 1-bit PNG data URIs.
-png = "0.18"
+# ^GF bitmaps become 1-bit PNG data URIs, encoded in mask_png.rs as png 0.18 would.
+fdeflate = "0.3"
+crc32fast = "1"
 base64 = "0.22"
 
 [dev-dependencies]
 zpl-parser = { path = "../zpl-parser" }
+png = "0.18"
+
+[[bench]]
+name = "render"
+harness = false

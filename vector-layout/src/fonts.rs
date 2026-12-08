@@ -5,7 +5,7 @@
 use std::sync::{Arc, OnceLock};
 
 use subsetter::GlyphRemapper;
-use ttf_parser::{Face, Tag};
+use ttf_parser::{Face, GlyphId, Tag};
 
 /// Fonts built into the renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -25,8 +25,8 @@ pub enum FontId {
     DejaVuMonoBold,
 }
 
-/// Number of [`FontId`]s, for the per-font caches.
-pub(crate) const BUILTIN_FONTS: usize = 6;
+/// Number of [`FontId`]s, for per-font caches indexed by `id as usize`.
+pub const BUILTIN_FONTS: usize = 6;
 
 impl FontId {
     /// Raw font file bytes (face index 0). The files are included by png-renderer, which
@@ -57,9 +57,19 @@ impl FontId {
         SHAPERS[self as usize].get_or_init(|| rustybuzz::Face::from_face(self.face().clone()))
     }
 
+    /// [`Face::glyph_index`] of `ch`, looked up once per font for ASCII.
+    pub fn glyph_index(self, ch: char) -> Option<GlyphId> {
+        static ASCII: [OnceLock<[Option<GlyphId>; 128]>; BUILTIN_FONTS] = [const { OnceLock::new() }; BUILTIN_FONTS];
+        let ascii = ASCII[self as usize].get_or_init(|| std::array::from_fn(|c| self.face().glyph_index(char::from(c as u8))));
+        match ascii.get(ch as usize) {
+            Some(&glyph) => glyph,
+            None => self.face().glyph_index(ch),
+        }
+    }
+
     /// Glyph ID for `ch` (0 / .notdef when the font has no glyph for it).
     pub fn glyph(self, ch: char) -> u16 {
-        self.face().glyph_index(ch).map(|g| g.0).unwrap_or(0)
+        self.glyph_index(ch).map(|g| g.0).unwrap_or(0)
     }
 }
 
@@ -159,6 +169,14 @@ impl Fonts {
         }
     }
 
+    /// [`Face::glyph_index`] of `ch` in `key`.
+    pub fn glyph_index(&self, key: FontKey, ch: char) -> Option<GlyphId> {
+        match key {
+            FontKey::Builtin(id) => id.glyph_index(ch),
+            FontKey::Custom(_) => self.face(key).glyph_index(ch),
+        }
+    }
+
     /// Raw font file of `key`; its face is at index 0.
     pub fn data(&self, key: FontKey) -> &[u8] {
         match key {
@@ -186,6 +204,16 @@ impl Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glyph_index_matches_the_face() {
+        let ids = [FontId::Triumvirate, FontId::DejaVuMono, FontId::DejaVuSansBold, FontId::OcrB, FontId::OcrA, FontId::DejaVuMonoBold];
+        for id in ids {
+            for ch in ('\0'..='\u{3ff}').chain(['€', '™', '\u{2212}', '\u{fffd}']) {
+                assert_eq!(id.glyph_index(ch), id.face().glyph_index(ch), "{id:?} {ch:?}");
+            }
+        }
+    }
 
     #[test]
     fn same_custom_font_is_registered_once() {

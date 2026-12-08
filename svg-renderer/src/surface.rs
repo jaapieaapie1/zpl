@@ -6,15 +6,19 @@
 //! only opened for a clip, a reverse element or stroked text. Glyphs are the exception:
 //! each outline is defined once in `<defs>` and placed with a `<use>` transform.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
 
 use base64::Engine;
 use ttf_parser::{GlyphId, OutlineBuilder};
-use vector_layout::{Color, FillRule, FontKey, GlyphRun, Glyphs, ImageMask, Stroke, Surface};
+use vector_layout::{BUILTIN_FONTS, Color, FillRule, FontId, FontKey, GlyphRun, Glyphs, ImageMask, Stroke, Surface};
 use zpl_state_manager::PageSetup;
 
-use crate::write::{num, PathData, DOT, SCALE};
+use crate::mask_png;
+use crate::write::{int, num, PathData, DOT, SCALE};
 
 const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
@@ -49,6 +53,45 @@ enum GlyphDef {
     Stroked(FontKey, u16, u32, u32),
 }
 
+/// FxHash: the glyph maps are keyed by a few small integers, for which SipHash's DoS
+/// resistance is not needed and costs more than the lookup itself.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b.into());
+        }
+    }
+
+    fn write_u16(&mut self, v: u16) {
+        self.write_u64(v.into());
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v.into());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+
+    fn write_isize(&mut self, v: isize) {
+        self.write_u64(v as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type BuildFxHasher = BuildHasherDefault<FxHasher>;
+
 pub(crate) struct SvgSurface {
     pub pages: Vec<String>,
     /// Sanitised prefix of every element id.
@@ -62,10 +105,10 @@ pub(crate) struct SvgSurface {
     path: PathData,
     /// Defined glyphs of the current page and their id numbers; `None` for glyphs without
     /// an outline, which draw nothing.
-    glyph_ids: HashMap<GlyphDef, Option<u32>>,
-    /// Outline path data in font units, kept across pages because every page needs its own
-    /// definitions.
-    outlines: HashMap<(FontKey, u16), Option<String>>,
+    glyph_ids: HashMap<GlyphDef, Option<u32>, BuildFxHasher>,
+    /// Path data of downloaded fonts' glyph definitions, kept across pages because every page
+    /// needs its own definitions. Built-in fonts' are cached across renders instead.
+    outlines: HashMap<GlyphDef, Option<String>, BuildFxHasher>,
     /// PNG data URIs of the ^GF bitmaps drawn so far, which ^PQ copies repeat.
     images: Vec<(ImageMask, Color, String)>,
     /// Ids are numbered across the whole document so pages can be inlined into one HTML
@@ -86,8 +129,8 @@ impl SvgSurface {
             state: INITIAL,
             stack: Vec::new(),
             path: PathData::default(),
-            glyph_ids: HashMap::new(),
-            outlines: HashMap::new(),
+            glyph_ids: HashMap::default(),
+            outlines: HashMap::default(),
             images: Vec::new(),
             next_id: 0,
             text_stroke: None,
@@ -120,22 +163,27 @@ impl SvgSurface {
         if let Some(&id) = self.glyph_ids.get(&def) {
             return id;
         }
-        let d = match def {
-            GlyphDef::Fill(font, glyph) => self
-                .outlines
-                .entry((font, glyph))
-                .or_insert_with(|| outline(face, glyph, [1.0, 1.0], 2))
-                .clone(),
-            GlyphDef::Stroked(_, glyph, sx, sy) => {
-                let upem = face.units_per_em() as f32;
-                outline(face, glyph, [f32::from_bits(sx) / upem, -f32::from_bits(sy) / upem], DOT)
-            }
+        let id = self.next_id;
+        let define = |defs: &mut String, prefix: &str, d: &str| {
+            defs.push_str("<path id=\"");
+            defs.push_str(prefix);
+            defs.push('g');
+            int(defs, id);
+            defs.push_str("\" d=\"");
+            defs.push_str(d);
+            defs.push_str("\"/>\n");
         };
-        let id = d.map(|d| {
-            let id = self.id();
-            let _ = writeln!(self.defs, "<path id=\"{}g{id}\" d=\"{d}\"/>", self.prefix);
-            id
-        });
+        let defined = match def {
+            GlyphDef::Fill(FontKey::Builtin(font), glyph) => builtin_outline(font, glyph).map(|d| define(&mut self.defs, &self.prefix, d)),
+            GlyphDef::Stroked(FontKey::Builtin(font), ..) => STROKED_OUTLINES.with_borrow_mut(|outlines| {
+                if outlines.len() >= STROKED_OUTLINES_MAX {
+                    outlines.clear();
+                }
+                outlines.entry(def).or_insert_with(|| def_outline(def, font.face())).as_deref().map(|d| define(&mut self.defs, &self.prefix, d))
+            }),
+            _ => self.outlines.entry(def).or_insert_with(|| def_outline(def, face)).as_deref().map(|d| define(&mut self.defs, &self.prefix, d)),
+        };
+        let id = defined.map(|()| self.id());
         self.glyph_ids.insert(def, id);
         id
     }
@@ -152,7 +200,11 @@ impl SvgSurface {
         let Some(n) = self.glyph_def(def, run.face) else {
             return;
         };
-        let _ = write!(self.body, "<use xlink:href=\"#{}g{n}\"", self.prefix);
+        self.body.push_str("<use xlink:href=\"#");
+        self.body.push_str(&self.prefix);
+        self.body.push('g');
+        int(&mut self.body, n);
+        self.body.push('"');
         transform_attr(&mut self.body, mul(glyph_matrix, self.state.ctm));
         fill_attr(&mut self.body, self.state.fill);
         self.body.push_str("/>\n");
@@ -229,6 +281,40 @@ fn transform_attr(out: &mut String, m: [f32; 6]) {
     out.push_str(")\"");
 }
 
+/// Path data of `def`, whose font is `face`.
+fn def_outline(def: GlyphDef, face: &ttf_parser::Face) -> Option<String> {
+    match def {
+        GlyphDef::Fill(_, glyph) => outline(face, glyph, [1.0, 1.0], 2),
+        GlyphDef::Stroked(_, glyph, sx, sy) => {
+            let upem = face.units_per_em() as f32;
+            outline(face, glyph, [f32::from_bits(sx) / upem, -f32::from_bits(sy) / upem], DOT)
+        }
+    }
+}
+
+/// Bound on [`STROKED_OUTLINES`], which is emptied when it fills up: a label set uses a few
+/// sizes of a few bitmap fonts, but em sizes are not bounded in general.
+const STROKED_OUTLINES_MAX: usize = 4096;
+
+thread_local! {
+    /// Path data of built-in fonts' stroked glyph definitions, shared by the renders on this
+    /// thread.
+    static STROKED_OUTLINES: RefCell<HashMap<GlyphDef, Option<String>, BuildFxHasher>> = RefCell::default();
+}
+
+/// Unscaled path data of a built-in font's glyph, made once per process and shared by every
+/// render, since the font never changes.
+fn builtin_outline(font: FontId, glyph: u16) -> Option<&'static str> {
+    type FontOutlines = Box<[OnceLock<Option<Box<str>>>]>;
+    static OUTLINES: [OnceLock<FontOutlines>; BUILTIN_FONTS] = [const { OnceLock::new() }; BUILTIN_FONTS];
+    let face = font.face();
+    let glyphs = OUTLINES[font as usize].get_or_init(|| (0..face.number_of_glyphs()).map(|_| OnceLock::new()).collect());
+    glyphs
+        .get(usize::from(glyph))?
+        .get_or_init(|| def_outline(GlyphDef::Fill(font.into(), glyph), face).map(String::into_boxed_str))
+        .as_deref()
+}
+
 /// Path data of `glyph`'s outline scaled by `scale`, `None` when it has none.
 fn outline(face: &ttf_parser::Face, glyph: u16, scale: [f32; 2], decimals: u32) -> Option<String> {
     let mut builder = Outline { path: PathData::default(), scale, decimals };
@@ -277,25 +363,13 @@ impl OutlineBuilder for Outline {
     }
 }
 
-/// `mask` as a 1-bit indexed PNG: unset bits transparent, set bits `color`. ^GF rows are
-/// already PNG's 1-bit row format (MSB first, whole bytes), so the data is used as is.
+/// `mask` as a 1-bit PNG data URI: unset bits transparent, set bits `color`.
 fn png_data_uri(mask: &ImageMask, color: Color) -> String {
-    let mut png = Vec::with_capacity(mask.data.len() / 4 + 128);
-    {
-        let mut encoder = png::Encoder::new(&mut png, mask.width, mask.height);
-        encoder.set_color(png::ColorType::Indexed);
-        encoder.set_depth(png::BitDepth::One);
-        let ink = if color == Color::White { 0xff } else { 0 };
-        encoder.set_palette(vec![0xff - ink, 0xff - ink, 0xff - ink, ink, ink, ink]);
-        encoder.set_trns(vec![0]);
-        // Filters predict bytes, not the packed pixels of a 1-bit image, so they cost time
-        // for nothing; fdeflate's fast mode is several times quicker than the default.
-        encoder.set_filter(png::Filter::NoFilter);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header().expect("PNG header for a valid size");
-        writer.write_image_data(&mask.data).expect("mask data is height rows of width / 8 bytes");
-    }
-    let mut uri = String::from("data:image/png;base64,");
+    const PREFIX: &str = "data:image/png;base64,";
+    let png = mask_png::encode(mask, if color == Color::White { 0xff } else { 0 });
+    let len = base64::encoded_len(png.len(), true).expect("PNG fits in memory as base64");
+    let mut uri = String::with_capacity(PREFIX.len() + len);
+    uri.push_str(PREFIX);
     base64::engine::general_purpose::STANDARD.encode_string(&png, &mut uri);
     uri
 }

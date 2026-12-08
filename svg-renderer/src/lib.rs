@@ -12,6 +12,7 @@
 use vector_layout::Fonts;
 use zpl_state_manager::{DrawInstruction, PageSetup, DEFAULT_DPMM};
 
+mod mask_png;
 mod surface;
 mod write;
 
@@ -233,6 +234,15 @@ mod tests {
         // Spaces have no outline: nothing is drawn or defined for them.
         let svg = one("^XA^FO10,10^A0N,30^FDa a^FS^XZ");
         assert_eq!((count(&svg, "<path id="), count(&svg, "<use ")), (1, 2));
+    }
+
+    #[test]
+    fn cached_outlines_render_like_fresh_ones() {
+        let zpl = "^XA^FO10,10^A0N,30^FDab^FS^FO10,60^ADN^FDab^FS^FO10,90^AD,36,20^FDab^FS^XZ";
+        let svg = one(zpl);
+        assert_eq!(count(&svg, "<path id="), 6, "{svg}");
+        assert_eq!(one(zpl), svg);
+        std::thread::spawn(move || assert_eq!(one(zpl), svg)).join().unwrap();
     }
 
     #[test]

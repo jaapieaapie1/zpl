@@ -3491,6 +3491,8 @@ name = "svg-renderer"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "crc32fast",
+ "fdeflate",
  "png",
  "ttf-parser",
  "vector-layout",

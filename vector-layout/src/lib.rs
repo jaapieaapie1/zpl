@@ -19,7 +19,7 @@ mod surface;
 mod symbols;
 mod text;
 
-pub use fonts::{FontId, FontKey, Fonts};
+pub use fonts::{BUILTIN_FONTS, FontId, FontKey, Fonts};
 pub use graphic::ImageMask;
 pub use surface::{Color, FillRule, Glyph, GlyphRun, Glyphs, PlacedGlyph, Stroke, Surface};
 

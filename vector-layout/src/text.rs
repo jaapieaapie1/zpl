@@ -162,7 +162,7 @@ const FALLBACKS: [FontId; 2] = [FontId::Triumvirate, FontId::DejaVuSansBold];
 /// default) or its .notdef glyph (`notdef`).
 #[inline]
 fn resolve(fonts: &Fonts, primary: FontKey, ch: char, notdef: bool) -> (FontKey, u16, char) {
-    if let Some(g) = fonts.face(primary).glyph_index(ch) {
+    if let Some(g) = fonts.glyph_index(primary, ch) {
         return (primary, g.0, ch);
     }
     resolve_fallback(fonts, primary, ch, notdef)
@@ -175,11 +175,11 @@ fn resolve_fallback(fonts: &Fonts, primary: FontKey, ch: char, notdef: bool) -> 
         if key == primary {
             continue;
         }
-        if let Some(g) = id.face().glyph_index(ch) {
+        if let Some(g) = id.glyph_index(ch) {
             return (key, g.0, ch);
         }
     }
-    match fonts.face(primary).glyph_index(' ') {
+    match fonts.glyph_index(primary, ' ') {
         Some(space) if !notdef => (primary, space.0, ' '),
         _ => (primary, 0, ch),
     }
@@ -299,7 +299,7 @@ impl Field {
         let face = ctx.fonts.face(self.font);
         let mut glyphs = Vec::with_capacity(text.len());
         let whole = text.char_indices().all(|(i, c)| {
-            face.glyph_index(c).map(|g| glyphs.push(Glyph { id: g.0, text: &text[i..i + c.len_utf8()] })).is_some()
+            ctx.fonts.glyph_index(self.font, c).map(|g| glyphs.push(Glyph { id: g.0, text: &text[i..i + c.len_utf8()] })).is_some()
         });
         if whole {
             let (offset, tc) = self.char_spacing(self.font, self.size_x);

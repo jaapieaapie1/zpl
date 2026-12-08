@@ -70,14 +70,11 @@ use tower_http::map_request_body::MapRequestBodyLayer;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 use zpl_parser::Parser;
-use zpl_state_manager::{Page, StateManager, DEFAULT_DPMM, DPMM_VALUES, MAX_PAGES};
+use zpl_state_manager::{StateManager, DEFAULT_DPMM, DPMM_VALUES, MAX_PAGES};
 
 /// Largest accepted ZPL body, after decompression. A label that is one big ~DG bitmap is
 /// ~40-90 KB, so this fits a batch of about a thousand of them.
 pub const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
-
-/// Largest PDF or SVG label body rendered on the async worker instead of a blocking thread.
-const INLINE_MAX_BYTES: usize = 4 * 1024;
 
 /// The playground's files: `ZPL_PLAYGROUND_DIR`, or `zpl-wasm/www` in this repository.
 pub fn playground_dir() -> PathBuf {
@@ -196,67 +193,13 @@ fn render_documents(
     dpmm: u32,
     watermark: Option<&str>,
 ) -> Result<Rendered, RenderError> {
-    prepare(documents, dpmm, watermark)?.draw(format, page)
-}
-
-/// Parsed and laid-out pages, ready to draw, with the time each stage took so far.
-struct Prepared {
-    pages: Vec<Page>,
-    file_page_counts: Vec<usize>,
-    timings: Vec<(&'static str, Duration)>,
-    last: Instant,
-}
-
-impl Prepared {
-    fn mark(&mut self, stage: &'static str) {
+    let mut timings = Vec::new();
+    let mut last = Instant::now();
+    let mut mark = |stage: &'static str| {
         let now = Instant::now();
-        self.timings.push((stage, now - self.last));
-        self.last = now;
-    }
-
-    fn draw(mut self, format: Format, page: usize) -> Result<Rendered, RenderError> {
-        let page_count = self.pages.len();
-        let bytes = match format {
-            Format::Pdf => {
-                let pages: Vec<_> = self.pages.iter().map(|p| (p.setup, p.instructions.as_slice())).collect();
-                let bytes = PdfRenderer::for_page(&pages[0].0).render_pages(&pages);
-                self.mark("render");
-                bytes
-            }
-            Format::Png => {
-                let Some(page) = page.checked_sub(1).and_then(|i| self.pages.get(i)) else {
-                    return Err(RenderError::NoSuchPage { page, page_count });
-                };
-                let image = PngRenderer::for_page(&page.setup, false).render(&page.instructions);
-                self.mark("render");
-                let bytes = png_renderer::encode_png(&image).map_err(|e| RenderError::Encode(e.to_string()))?;
-                self.mark("encode");
-                bytes
-            }
-            Format::Svg => {
-                let Some(page) = page.checked_sub(1).and_then(|i| self.pages.get(i)) else {
-                    return Err(RenderError::NoSuchPage { page, page_count });
-                };
-                let svg = SvgRenderer::for_page(&page.setup).render(&page.instructions);
-                self.mark("render");
-                svg.into_bytes()
-            }
-        };
-        Ok(Rendered { bytes, page_count, file_page_counts: self.file_page_counts, timings: self.timings })
-    }
-
-    /// Whether drawing is quick enough to do on an async worker: one page of PDF or SVG.
-    fn draws_quickly(&self, format: Format) -> bool {
-        match format {
-            Format::Pdf => self.pages.len() == 1,
-            Format::Svg => true,
-            Format::Png => false,
-        }
-    }
-}
-
-fn prepare(documents: &[(Option<&str>, &str)], dpmm: u32, watermark: Option<&str>) -> Result<Prepared, RenderError> {
-    let mut prepared = Prepared { pages: Vec::new(), file_page_counts: Vec::new(), timings: Vec::new(), last: Instant::now() };
+        timings.push((stage, now - last));
+        last = now;
+    };
 
     // Parse everything first, so a bad file is reported before any layout work.
     let mut parsed = Vec::with_capacity(documents.len());
@@ -267,27 +210,58 @@ fn prepare(documents: &[(Option<&str>, &str)], dpmm: u32, watermark: Option<&str
         })?;
         parsed.push(commands);
     }
-    prepared.mark("parse");
+    mark("parse");
 
     // A fresh StateManager per file: one file's printer state must not leak into the next.
+    let mut pages = Vec::new();
+    let mut file_page_counts = Vec::with_capacity(parsed.len());
     for commands in parsed {
-        let remaining = MAX_PAGES - prepared.pages.len();
+        let remaining = MAX_PAGES - pages.len();
         if remaining == 0 {
-            prepared.file_page_counts.push(0);
+            file_page_counts.push(0);
             continue;
         }
         let mut state = StateManager::new();
         state.set_dpmm(dpmm);
         state.set_max_pages(remaining);
         let file_pages = state.process_pages(commands);
-        prepared.file_page_counts.push(file_pages.len());
-        prepared.pages.extend(file_pages);
+        file_page_counts.push(file_pages.len());
+        pages.extend(file_pages);
     }
     if let Some(text) = watermark {
-        prepared.pages.iter_mut().for_each(|p| p.add_watermark(text));
+        pages.iter_mut().for_each(|p| p.add_watermark(text));
     }
-    prepared.mark("state");
-    Ok(prepared)
+    let page_count = pages.len();
+    mark("state");
+
+    let bytes = match format {
+        Format::Pdf => {
+            let pages: Vec<_> = pages.iter().map(|p| (p.setup, p.instructions.as_slice())).collect();
+            let bytes = PdfRenderer::for_page(&pages[0].0).render_pages(&pages);
+            mark("render");
+            bytes
+        }
+        Format::Png => {
+            let Some(page) = page.checked_sub(1).and_then(|i| pages.get(i)) else {
+                return Err(RenderError::NoSuchPage { page, page_count });
+            };
+            let image = PngRenderer::for_page(&page.setup, false).render(&page.instructions);
+            mark("render");
+            let bytes = png_renderer::encode_png(&image).map_err(|e| RenderError::Encode(e.to_string()))?;
+            mark("encode");
+            bytes
+        }
+        Format::Svg => {
+            let Some(page) = page.checked_sub(1).and_then(|i| pages.get(i)) else {
+                return Err(RenderError::NoSuchPage { page, page_count });
+            };
+            let svg = SvgRenderer::for_page(&page.setup).render(&page.instructions);
+            mark("render");
+            svg.into_bytes()
+        }
+    };
+
+    Ok(Rendered { bytes, page_count, file_page_counts, timings })
 }
 
 /// Renders a small label touching every font and the QR/barcode/compression code, so the
@@ -318,27 +292,6 @@ enum Input {
 }
 
 impl Input {
-    /// Whether this is one small label without bitmaps, which parses and lays out in
-    /// microseconds. Bitmaps (^GF, ~DG, ~DY) are left out whatever their size: their data
-    /// can expand far beyond the body. Any "GF", "DG" or "DY" counts, as ^CC can change the
-    /// prefix.
-    fn prepares_quickly(&self, format: Format) -> bool {
-        let Input::Label(zpl) = self else { return false };
-        format != Format::Png
-            && zpl.len() <= INLINE_MAX_BYTES
-            && !zpl.as_bytes().windows(2).any(|w| [b"GF", b"DG", b"DY"].iter().any(|m| w.eq_ignore_ascii_case(*m)))
-    }
-
-    fn prepare(&self, dpmm: u32, watermark: Option<&str>) -> Result<Prepared, RenderError> {
-        match self {
-            Input::Label(zpl) => prepare(&[(None, zpl)], dpmm, watermark),
-            Input::Files(files) => {
-                let documents: Vec<_> = files.iter().map(|(name, zpl)| (Some(name.as_str()), zpl.as_str())).collect();
-                prepare(&documents, dpmm, watermark)
-            }
-        }
-    }
-
     /// Memory budget this input takes ([`admission::RENDER_PERMITS`]): one per started MiB.
     fn permits(&self) -> u32 {
         let bytes = match self {
@@ -515,46 +468,33 @@ async fn render(
         Input::Label(_) => 1,
         Input::Files(files) => files.len(),
     };
-    let multipart = matches!(input, Input::Files(_));
-    // Handing work to a blocking thread costs more than a small PDF or SVG label takes, so
-    // those render here. The ticket goes with a blocking render: if the client hangs up,
-    // the render still holds its slot until it is done.
-    let result = if input.prepares_quickly(format) {
-        // Microseconds for a label this small.
+    // The ticket goes with the render: if the client hangs up, the render still holds its
+    // slot until it is done.
+    let result = tokio::task::spawn_blocking(move || {
+        let _ticket = ticket;
+        // Only requests with an Idempotency-Key need it; microseconds for a typical label.
         let fingerprint = fingerprint_needed.then(|| input.fingerprint(format, page, dpmm));
-        match input.prepare(dpmm, watermark) {
-            Ok(prepared) if prepared.draws_quickly(format) => Ok((prepared.draw(format, page), fingerprint)),
-            Ok(prepared) => {
-                tokio::task::spawn_blocking(move || {
-                    let _ticket = ticket;
-                    (prepared.draw(format, page), fingerprint)
-                })
-                .await
+        let rendered = match &input {
+            Input::Label(zpl) => render_documents(&[(None, zpl)], format, page, dpmm, watermark),
+            Input::Files(files) => {
+                let documents: Vec<_> = files.iter().map(|(name, zpl)| (Some(name.as_str()), zpl.as_str())).collect();
+                render_documents(&documents, format, page, dpmm, watermark)
             }
-            Err(e) => Ok((Err(e), fingerprint)),
-        }
-    } else {
-        tokio::task::spawn_blocking(move || {
-            let _ticket = ticket;
-            // Only requests with an Idempotency-Key need it; microseconds for a typical label.
-            let fingerprint = fingerprint_needed.then(|| input.fingerprint(format, page, dpmm));
-            (input.prepare(dpmm, watermark).and_then(|prepared| prepared.draw(format, page)), fingerprint)
-        })
-        .await
-    };
+        };
+        rendered.map(|rendered| (queue, rendered, matches!(input, Input::Files(_)), fingerprint))
+    })
+    .await;
 
-    let (rendered, fingerprint) = match result {
-        Ok((Ok(rendered), fingerprint)) => (rendered, fingerprint),
-        Ok((Err(RenderError::Parse { file: None, message }), _)) => {
+    let (queue, rendered, multipart, fingerprint) = match result {
+        Ok(Ok(ok)) => ok,
+        Ok(Err(RenderError::Parse { file: None, message })) => {
             return error(StatusCode::BAD_REQUEST, format!("parse error: {message}"))
         }
-        Ok((Err(RenderError::Parse { file: Some(file), message }), _)) => {
+        Ok(Err(RenderError::Parse { file: Some(file), message })) => {
             return error(StatusCode::BAD_REQUEST, format!("parse error in {file}: {message}"))
         }
-        Ok((Err(RenderError::Encode(e)), _)) => {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, format!("encode error: {e}"))
-        }
-        Ok((Err(RenderError::NoSuchPage { page, page_count }), _)) => {
+        Ok(Err(RenderError::Encode(e))) => return error(StatusCode::INTERNAL_SERVER_ERROR, format!("encode error: {e}")),
+        Ok(Err(RenderError::NoSuchPage { page, page_count })) => {
             return error(StatusCode::BAD_REQUEST, format!("page {page} out of range; the label has {page_count} page(s)"))
         }
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, format!("render task failed: {e}")),
@@ -946,25 +886,6 @@ mod tests {
         assert_eq!(response.headers()[header::CONTENT_TYPE], "image/svg+xml");
         let svg = String::from_utf8(body_bytes(response).await.to_vec()).unwrap();
         assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
-    }
-
-    #[test]
-    fn only_small_vector_labels_without_bitmaps_render_inline() {
-        let label = |zpl: &str| Input::Label(zpl.to_string());
-        assert!(label(LABEL).prepares_quickly(Format::Pdf));
-        assert!(label(LABEL).prepares_quickly(Format::Svg));
-        assert!(!label(LABEL).prepares_quickly(Format::Png));
-        assert!(!label("^XA^FO1,1^GFA,2,2,1,FFFF^FS^XZ").prepares_quickly(Format::Pdf));
-        assert!(!label("^XA~dgR:A.GRF,2,1,FFFF^XZ").prepares_quickly(Format::Pdf));
-        assert!(!label(&"^XA^XZ".repeat(1000)).prepares_quickly(Format::Pdf));
-        assert!(!Input::Files(vec![("a.zpl".into(), LABEL.into())]).prepares_quickly(Format::Pdf));
-
-        let one = label(LABEL).prepare(DEFAULT_DPMM, None).unwrap();
-        assert!(one.draws_quickly(Format::Pdf));
-        let copies = label("^XA^FO1,1^GB10,10,10^FS^PQ3^XZ").prepare(DEFAULT_DPMM, None).unwrap();
-        assert_eq!(copies.pages.len(), 3);
-        assert!(!copies.draws_quickly(Format::Pdf));
-        assert!(copies.draws_quickly(Format::Svg));
     }
 
     #[tokio::test]

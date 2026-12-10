@@ -16,6 +16,10 @@ imageproc = "0.25"
 qr-encode = { git = "https://github.com/jaapieaapie1/qrcode.git", rev = "2968749a95e03f715b2686bc1a7f44a59d6bf390", default-features = false }
 qr-core = { git = "https://github.com/jaapieaapie1/qrcode.git", rev = "2968749a95e03f715b2686bc1a7f44a59d6bf390", default-features = false }
 ab_glyph = "0.2"
+# Greyscale PNG writer (src/png_encode.rs, src/deflate.rs).
+fdeflate = "0.3"
+crc32fast = "1"
+simd-adler32 = "0.3"
 zpl-symbols = { path = "../zpl-symbols" }
 # ^PA advanced text layout (src/layout.rs).
 rustybuzz = "0.20.1"
@@ -25,3 +29,7 @@ unicode-bidi-mirroring = "0.4.0"
 [dev-dependencies]
 # Decodes the ^BQ symbols in the qr tests.
 qr-decode = { git = "https://github.com/jaapieaapie1/qrcode.git", rev = "2968749a95e03f715b2686bc1a7f44a59d6bf390", default-features = false }
+
+[[bench]]
+name = "render"
+harness = false

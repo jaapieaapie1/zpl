@@ -12,7 +12,10 @@ use zpl_symbols::linear::{self, LinearSymbol, Symbology};
 use zpl_symbols::matrix::{self, Matrix};
 
 pub mod code128;
+mod deflate;
+mod glyphs;
 mod layout;
+mod png_encode;
 pub mod qr;
 mod symbols;
 
@@ -32,6 +35,106 @@ pub static OCR_A: &[u8] = include_bytes!("../fonts/OCRA.ttf");
 const WHITE: Rgb<u8> = Rgb([255, 255, 255]);
 const BLACK: Rgb<u8> = Rgb([0, 0, 0]);
 
+/// A white `width` x `height` image: one memset, where `ImageBuffer::from_pixel` zeroes the
+/// buffer and then writes it again pixel by pixel.
+pub(crate) fn white_image(width: u32, height: u32) -> RgbImage {
+    let len = width as usize * height as usize * 3;
+    ImageBuffer::from_raw(width, height, vec![255; len]).expect("buffer matches the image size")
+}
+
+/// Paints `color` over columns `x0..x1` of rows `y0..y1`, clipped to the image, a row slice at
+/// a time.
+pub(crate) fn fill_area(image: &mut RgbImage, (x0, x1): (u32, u32), (y0, y1): (u32, u32), color: Rgb<u8>) {
+    let (width, height) = image.dimensions();
+    let (x1, y1) = (x1.min(width), y1.min(height));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let stride = width as usize * 3;
+    let (from, to) = (x0 as usize * 3, x1 as usize * 3);
+    let gray = color[0] == color[1] && color[1] == color[2];
+    for row in image.chunks_exact_mut(stride).take(y1 as usize).skip(y0 as usize) {
+        let span = &mut row[from..to];
+        if gray {
+            span.fill(color[0]);
+        } else {
+            span.as_chunks_mut::<3>().0.fill(color.0);
+        }
+    }
+}
+
+/// Copies row `from` of `image` over rows `to` (clipped to the image): for symbols whose
+/// rows repeat, drawn once and copied.
+fn repeat_row(image: &mut RgbImage, from: u32, to: std::ops::Range<u32>) {
+    let stride = image.width() as usize * 3;
+    let source = from as usize * stride..(from as usize + 1) * stride;
+    for y in to.start..to.end.min(image.height()) {
+        image.copy_within(source.clone(), y as usize * stride);
+    }
+}
+
+/// Copies the non-white pixels of `src` over `dst`, rows of whole pixels: white (>= 250 in
+/// every channel) leaves the target. Text and symbol images are mostly white, so blocks of 16
+/// white pixels are skipped on one (vectorised) minimum over their bytes.
+fn blend_row(src: &[u8], dst: &mut [u8]) {
+    let (src_blocks, src_rest) = src.as_chunks::<{ 16 * 3 }>();
+    let (dst_blocks, dst_rest) = dst.as_chunks_mut::<{ 16 * 3 }>();
+    for (s, d) in src_blocks.iter().zip(dst_blocks) {
+        if s.iter().fold(255, |m, &b| m.min(b)) < 250 {
+            blend_pixels(s, d);
+        }
+    }
+    blend_pixels(src_rest, dst_rest);
+}
+
+/// [`blend_row`] a pixel at a time.
+fn blend_pixels(src: &[u8], dst: &mut [u8]) {
+    for (s, d) in src.as_chunks::<3>().0.iter().zip(dst.as_chunks_mut::<3>().0) {
+        if s[0].min(s[1]).min(s[2]) < 250 {
+            *d = *s;
+        }
+    }
+}
+
+/// Runs of set bits in a row of 1-bit pixels (most significant bit first), a byte at a time.
+fn bit_runs(bytes: &[u8]) -> impl Iterator<Item = (u32, u32)> + '_ {
+    let len = bytes.len() as u32 * 8;
+    // First bit from `from` on that is `set`.
+    let find = move |from: u32, set: bool| {
+        let mut i = from;
+        while i < len {
+            let byte = if set { bytes[i as usize / 8] } else { !bytes[i as usize / 8] };
+            let ahead = byte << (i % 8);
+            if ahead != 0 {
+                return i + ahead.leading_zeros();
+            }
+            i = (i / 8 + 1) * 8;
+        }
+        len
+    };
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        let start = find(i, true);
+        i = find(start, false);
+        (start < i).then_some((start, i))
+    })
+}
+
+/// Runs of set entries in `0..len`, as `(start, end)` pairs.
+fn runs(len: u32, set: impl Fn(u32) -> bool) -> impl Iterator<Item = (u32, u32)> {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < len && !set(i) {
+            i += 1;
+        }
+        let start = i;
+        while i < len && set(i) {
+            i += 1;
+        }
+        (start < i).then_some((start, i))
+    })
+}
+
 pub struct PngRenderer {
     width: u32,
     height: u32,
@@ -46,8 +149,11 @@ pub struct PngRenderer {
     /// ^PMY: the finished page is mirrored left to right.
     mirrored: bool,
     /// Area drawn by the instruction being rendered: [x0, y0, x1, y1), clipped to the page.
-    #[cfg(feature = "source-map")]
+    /// Exact ink with `source-map`; otherwise a cheaper superset, which is all ^FR needs. Every
+    /// drawing path must record what it draws: ^FR inverts, and cleans up, only this area.
     drawn: std::cell::Cell<Option<[i64; 4]>>,
+    /// ^FR scratch page, white again after each reversed field: with ^LR every field is one.
+    scratch: std::cell::RefCell<Option<RgbImage>>,
 }
 
 /// The page area an instruction drew on, in dots.
@@ -451,8 +557,12 @@ impl TextFont {
     /// Draws one line with the top of its capitals at `top`.
     fn draw(&self, image: &mut RgbImage, x: i32, top: i32, line: &str) {
         let y = top - self.y_offset;
+        let face = match self.data {
+            layout::FontData::Static(d) => Some(d),
+            layout::FontData::Shared(_) => None,
+        };
         match self.cell {
-            None => drawing::draw_text_mut(image, BLACK, x, y, self.scale, &self.font, line),
+            None => glyphs::draw_text(image, x, y, self.scale, &self.font, face, line),
             Some((pitch, offset)) => {
                 use ab_glyph::{Font, ScaleFont};
                 let scale_x = self.font.as_scaled(self.scale).h_scale_factor();
@@ -467,7 +577,7 @@ impl TextFont {
                     };
                     let offset = offset.max(-left);
                     let cx = (x as f32 + i as f32 * pitch + offset).round() as i32;
-                    drawing::draw_text_mut(image, BLACK, cx, y, self.scale, &self.font, c.encode_utf8(&mut buf));
+                    glyphs::draw_text(image, cx, y, self.scale, &self.font, face, c.encode_utf8(&mut buf));
                 }
             }
         }
@@ -552,6 +662,7 @@ pub fn guarded_line(symbol: &LinearSymbol, module: u32) -> GuardedLine {
 /// the module width up to 10 dots (matches Labelary).
 pub(crate) struct Interpretation {
     font: FontRef<'static>,
+    face: &'static [u8],
     scale: PxScale,
     char_advance: f32,
     pub(crate) digit_height: f32,
@@ -603,7 +714,7 @@ impl Interpretation {
         };
         let scaled = font.as_scaled(scale);
         let (ascent, descent) = (scaled.ascent(), scaled.descent());
-        Self { font, scale, char_advance, digit_height, ascent, descent }
+        Self { font, face, scale, char_advance, digit_height, ascent, descent }
     }
 
     /// Height of the text and its gap to the bars, in whole dots.
@@ -619,17 +730,11 @@ impl Interpretation {
     /// Draws `text` one character per pitch, starting at `x` with its baseline at `baseline`.
     pub(crate) fn draw(&self, image: &mut RgbImage, text: &str, x: f32, baseline: f32) {
         let text_y = baseline - self.ascent;
+        let mut buf = [0u8; 4];
         for (i, ch) in text.chars().enumerate() {
             let ch_x = x + i as f32 * self.char_advance;
-            drawing::draw_text_mut(
-                image,
-                BLACK,
-                ch_x.round() as i32,
-                text_y.round() as i32,
-                self.scale,
-                &self.font,
-                &ch.to_string(),
-            );
+            let (x, y) = (ch_x.round() as i32, text_y.round() as i32);
+            glyphs::draw_text(image, x, y, self.scale, &self.font, Some(self.face), ch.encode_utf8(&mut buf));
         }
     }
 }
@@ -745,8 +850,8 @@ impl PngRenderer {
             scale: (1, 1),
             inverted: false,
             mirrored: false,
-            #[cfg(feature = "source-map")]
             drawn: std::cell::Cell::new(None),
+            scratch: std::cell::RefCell::new(None),
         }
     }
 
@@ -763,7 +868,7 @@ impl PngRenderer {
     }
 
     pub fn render(&self, instructions: &[DrawInstruction]) -> RgbImage {
-        let mut image: RgbImage = ImageBuffer::from_pixel(self.width, self.height, WHITE);
+        let mut image = white_image(self.width, self.height);
 
         for instruction in instructions {
             self.render_instruction(&mut image, instruction);
@@ -794,8 +899,24 @@ impl PngRenderer {
         }
         let (w, h) = (self.printer_dots(image.width()), self.printer_dots(image.height()));
         let src = |v: u32| (v as u64 * den as u64 / num as u64) as u32;
-        let cols: Vec<u32> = (0..w).map(|x| src(x).min(image.width() - 1)).collect();
-        ImageBuffer::from_fn(w, h, |x, y| *image.get_pixel(cols[x as usize], src(y).min(image.height() - 1)))
+        let cols: Vec<usize> = (0..w).map(|x| src(x).min(image.width() - 1) as usize * 3).collect();
+        let (stride, out_stride) = (image.width() as usize * 3, w as usize * 3);
+        let mut out = Vec::with_capacity(out_stride * h as usize);
+        let mut last = None;
+        for y in 0..h {
+            let row = src(y).min(image.height() - 1) as usize;
+            // Rows enlarged from the same format dot row are copies of the first.
+            if last == Some(row) {
+                out.extend_from_within(out.len() - out_stride..);
+                continue;
+            }
+            let source = &image.as_raw()[row * stride..(row + 1) * stride];
+            for &c in &cols {
+                out.extend_from_slice(&source[c..c + 3]);
+            }
+            last = Some(row);
+        }
+        ImageBuffer::from_raw(w, h, out).expect("buffer matches the image size")
     }
 
     /// Format dots to printer dots, rounded.
@@ -808,7 +929,7 @@ impl PngRenderer {
     /// drew nothing on the page).
     #[cfg(feature = "source-map")]
     pub fn render_with_bounds(&self, instructions: &[DrawInstruction]) -> (RgbImage, Vec<Option<Bounds>>) {
-        let mut image: RgbImage = ImageBuffer::from_pixel(self.width, self.height, WHITE);
+        let mut image = white_image(self.width, self.height);
         let mut bounds = Vec::with_capacity(instructions.len());
 
         for instruction in instructions {
@@ -845,10 +966,8 @@ impl PngRenderer {
     }
 
     /// Records that the current instruction drew in the `width` x `height` area at (`x`, `y`).
-    /// Compiles to nothing without the `source-map` feature.
     #[inline(always)]
     fn note_drawn(&self, x: i64, y: i64, width: u32, height: u32) {
-        #[cfg(feature = "source-map")]
         {
             let x0 = x.max(0);
             let y0 = y.max(0);
@@ -863,8 +982,6 @@ impl PngRenderer {
             };
             self.drawn.set(Some(area));
         }
-        #[cfg(not(feature = "source-map"))]
-        let _ = (x, y, width, height);
     }
 
     fn render_instruction(&self, image: &mut RgbImage, instruction: &DrawInstruction) {
@@ -992,18 +1109,31 @@ impl PngRenderer {
     fn render_reverse(&self, image: &mut RgbImage, inner: &DrawInstruction) {
         // No debug markers on the scratch page: they would be inverted too.
         let plain = PngRenderer { dpmm: self.dpmm, ..PngRenderer::new(image.width(), image.height()) };
-        let mut scratch: RgbImage = ImageBuffer::from_pixel(image.width(), image.height(), WHITE);
+        let mut scratch = match self.scratch.take() {
+            Some(page) if page.dimensions() == image.dimensions() => page,
+            _ => white_image(image.width(), image.height()),
+        };
         plain.render_instruction(&mut scratch, inner);
-        #[cfg(feature = "source-map")]
+        // Outside the area it drew on the scratch page is white: nothing to invert there.
         if let Some([x0, y0, x1, y1]) = plain.drawn.get() {
             self.note_drawn(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32);
-        }
-        for (target, drawn) in image.pixels_mut().zip(scratch.pixels()) {
-            let luma = (drawn[0] as u32 * 299 + drawn[1] as u32 * 587 + drawn[2] as u32 * 114) / 1000;
-            if luma < 128 {
-                *target = Rgb([255 - target[0], 255 - target[1], 255 - target[2]]);
+            let stride = image.width() as usize * 3;
+            let span = x0 as usize * 3..x1 as usize * 3;
+            let rows = image.chunks_exact_mut(stride).zip(scratch.chunks_exact_mut(stride));
+            for (target, drawn) in rows.take(y1 as usize).skip(y0 as usize) {
+                let drawn = &mut drawn[span.clone()];
+                // Branch-free so it vectorises: 255 - v is v ^ 255.
+                for (t, d) in target[span.clone()].chunks_exact_mut(3).zip(drawn.chunks_exact(3)) {
+                    let luma = (d[0] as u32 * 299 + d[1] as u32 * 587 + d[2] as u32 * 114) / 1000;
+                    let flip = if luma < 128 { 255 } else { 0 };
+                    for c in t {
+                        *c ^= flip;
+                    }
+                }
+                drawn.fill(255);
             }
         }
+        *self.scratch.borrow_mut() = Some(scratch);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1222,39 +1352,120 @@ impl PngRenderer {
         self.overlay_at(image, &rotated, x - margin as i64, y - margin as i64);
     }
 
-    fn overlay_image(&self, target: &mut RgbImage, source: &RgbImage, x: u32, y: u32) {
-        self.overlay_at(target, source, x as i64, y as i64);
-    }
-
     /// Copies the non-white pixels of `source` onto `target` at (`x`, `y`), clipping at the edges.
     fn overlay_at(&self, target: &mut RgbImage, source: &RgbImage, x: i64, y: i64) {
+        self.overlay_upright(target, source, false, x, y);
+    }
+
+    /// [`PngRenderer::overlay_at`] of `source` turned by `orientation` (as `imageops::rotate90`
+    /// and friends turn it), without building the turned copy.
+    fn overlay_turned(&self, target: &mut RgbImage, source: &RgbImage, orientation: Orientation, x: i64, y: i64) {
+        match orientation {
+            Orientation::Normal => self.overlay_upright(target, source, false, x, y),
+            Orientation::Rotated180 => self.overlay_upright(target, source, true, x, y),
+            Orientation::Rotated90 => self.overlay_sideways(target, source, true, x, y),
+            Orientation::Rotated270 => self.overlay_sideways(target, source, false, x, y),
+        }
+    }
+
+    /// [`PngRenderer::overlay_turned`] upright or `upside_down`, where each turned row is a
+    /// source row backwards, gathered into a row buffer.
+    fn overlay_upright(&self, target: &mut RgbImage, source: &RgbImage, upside_down: bool, x: i64, y: i64) {
+        let (sw, sh) = (source.width() as i64, source.height() as i64);
         // Ink box of what was copied: text and symbol images carry white padding.
         #[cfg(feature = "source-map")]
         let mut ink = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
-        let (source_w, target_w) = (source.width() as i64, target.width() as i64);
-        let (x0, x1) = ((-x).max(0), (target_w - x).min(source_w));
-        let (y0, y1) = ((-y).max(0), (target.height() as i64 - y).min(source.height() as i64));
+        let target_w = target.width() as i64;
+        let (x0, x1) = ((-x).max(0), (target_w - x).min(sw));
+        let (y0, y1) = ((-y).max(0), (target.height() as i64 - y).min(sh));
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let row_len = (x1 - x0) as usize * 3;
-        let (src, dst) = (source.as_raw(), &mut **target);
-        for src_y in y0..y1 {
-            let from = (src_y * source_w + x0) as usize * 3;
-            let to = ((y + src_y) * target_w + x + x0) as usize * 3;
-            let (src_row, dst_row) = (&src[from..from + row_len], &mut dst[to..to + row_len]);
-            // Branch-free so it vectorises: white (>= 250 in every channel) leaves the target.
-            for (s, d) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(3)) {
-                let keep = s[0].min(s[1]).min(s[2]) >= 250;
-                for c in 0..3 {
-                    d[c] = if keep { d[c] } else { s[c] };
+        #[cfg(not(feature = "source-map"))]
+        self.note_drawn(x + x0, y + y0, (x1 - x0) as u32, (y1 - y0) as u32);
+        let (len, stride) = ((x1 - x0) as usize, sw as usize * 3);
+        let (src, dst) = (source.as_raw().as_slice(), &mut **target);
+        let mut turned = vec![0; if upside_down { len * 3 } else { 0 }];
+        for row in y0..y1 {
+            let src_row: &[u8] = match upside_down {
+                false => &src[row as usize * stride..][x0 as usize * 3..][..len * 3],
+                true => {
+                    let end = (sh - 1 - row) as usize * stride + (sw - x0) as usize * 3;
+                    let pixels = src[end - len * 3..end].chunks_exact(3).rev();
+                    turned.chunks_exact_mut(3).zip(pixels).for_each(|(t, s)| t.copy_from_slice(s));
+                    &turned
                 }
-            }
+            };
+            let to = ((y + row) * target_w + x + x0) as usize * 3;
+            blend_row(src_row, &mut dst[to..to + len * 3]);
             #[cfg(feature = "source-map")]
             for (i, s) in src_row.chunks_exact(3).enumerate() {
                 if s[0].min(s[1]).min(s[2]) < 250 {
-                    let (target_x, target_y) = (x + x0 + i as i64, y + src_y);
+                    let (target_x, target_y) = (x + x0 + i as i64, y + row);
                     ink = [ink[0].min(target_x), ink[1].min(target_y), ink[2].max(target_x), ink[3].max(target_y)];
+                }
+            }
+        }
+        #[cfg(feature = "source-map")]
+        if ink[0] <= ink[2] {
+            self.note_drawn(ink[0], ink[1], (ink[2] - ink[0] + 1) as u32, (ink[3] - ink[1] + 1) as u32);
+        }
+    }
+
+    /// [`PngRenderer::overlay_turned`] a quarter turn clockwise (`clockwise`, turned row `row`
+    /// is source column `row` from the bottom up) or anticlockwise (column `sw - 1 - row` from
+    /// the top down). Symbol images repeat rows (the bars, the modules of 2D symbols), which
+    /// turned are runs of one pixel along each turned row: those are filled from one read.
+    fn overlay_sideways(&self, target: &mut RgbImage, source: &RgbImage, clockwise: bool, x: i64, y: i64) {
+        let (sw, sh) = (source.width() as i64, source.height() as i64);
+        let target_w = target.width() as i64;
+        let (x0, x1) = ((-x).max(0), (target_w - x).min(sh));
+        let (y0, y1) = ((-y).max(0), (target.height() as i64 - y).min(sw));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        #[cfg(feature = "source-map")]
+        let mut ink = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+        #[cfg(not(feature = "source-map"))]
+        self.note_drawn(x + x0, y + y0, (x1 - x0) as u32, (y1 - y0) as u32);
+        let stride = sw as usize * 3;
+        let src = source.as_raw().as_slice();
+        // Bands of equal source rows, as turned columns [start, end) within the clipped part.
+        let mut bands: Vec<(i64, i64, usize)> = Vec::new();
+        let mut rows = src.chunks_exact(stride).enumerate().peekable();
+        while let Some((first, row)) = rows.next() {
+            let mut last = first;
+            while let Some((i, _)) = rows.next_if(|&(_, next)| next == row) {
+                last = i;
+            }
+            let (start, end) = match clockwise {
+                true => (sh - 1 - last as i64, sh - first as i64),
+                false => (first as i64, last as i64 + 1),
+            };
+            let (start, end) = (start.max(x0), end.min(x1));
+            if start < end {
+                bands.push((start, end, first * stride));
+            }
+        }
+        let dst = &mut **target;
+        for row in y0..y1 {
+            let column = if clockwise { row } else { sw - 1 - row } as usize * 3;
+            let line = ((y + row) * target_w + x) as usize * 3;
+            for &(start, end, offset) in &bands {
+                let pixel = &src[offset + column..offset + column + 3];
+                if pixel[0].min(pixel[1]).min(pixel[2]) >= 250 {
+                    continue;
+                }
+                let span = &mut dst[line + start as usize * 3..line + end as usize * 3];
+                if pixel[0] == pixel[1] && pixel[1] == pixel[2] {
+                    span.fill(pixel[0]);
+                } else {
+                    span.chunks_exact_mut(3).for_each(|d| d.copy_from_slice(pixel));
+                }
+                #[cfg(feature = "source-map")]
+                {
+                    let (left, right, target_y) = (x + start, x + end - 1, y + row);
+                    ink = [ink[0].min(left), ink[1].min(target_y), ink[2].max(right), ink[3].max(target_y)];
                 }
             }
         }
@@ -1292,21 +1503,13 @@ impl PngRenderer {
             Orientation::Normal | Orientation::Rotated180 => (left - bw).max(0),
             Orientation::Rotated90 | Orientation::Rotated270 => (left - bh).max(0),
         };
-        match orientation {
-            Orientation::Normal => self.overlay_at(image, temp, left - bx, top - by),
-            Orientation::Rotated90 => {
-                let rotated = image::imageops::rotate90(temp);
-                self.overlay_at(image, &rotated, left - (th - by - bh), top - bx);
-            }
-            Orientation::Rotated180 => {
-                let rotated = image::imageops::rotate180(temp);
-                self.overlay_at(image, &rotated, left - (tw - bx - bw), top - (th - by - bh));
-            }
-            Orientation::Rotated270 => {
-                let rotated = image::imageops::rotate270(temp);
-                self.overlay_at(image, &rotated, left - by, top - (tw - bx - bw));
-            }
-        }
+        let (x, y) = match orientation {
+            Orientation::Normal => (left - bx, top - by),
+            Orientation::Rotated90 => (left - (th - by - bh), top - bx),
+            Orientation::Rotated180 => (left - (tw - bx - bw), top - (th - by - bh)),
+            Orientation::Rotated270 => (left - by, top - (tw - bx - bw)),
+        };
+        self.overlay_turned(image, temp, orientation, x, y);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1344,19 +1547,19 @@ impl PngRenderer {
             None => (0, height as f32 + text_gap + ip.digit_height),
         };
 
-        let mut temp_image: RgbImage = ImageBuffer::from_pixel(total_width.max(1), total_height.max(1), WHITE);
+        let mut temp_image = white_image(total_width.max(1), total_height.max(1));
 
-        let mut x_pos = pad;
-        for (i, &width) in widths.iter().enumerate() {
-            let pixel_width = width as u32 * bar_width;
-            if i % 2 == 0 {
-                for px in x_pos..x_pos + pixel_width {
-                    for py in bars_y..bars_y + height {
-                        temp_image.put_pixel(px, py, BLACK);
-                    }
+        // Every row of bars is the same: draw the first, copy it down.
+        if height > 0 {
+            let mut x_pos = pad;
+            for (i, &width) in widths.iter().enumerate() {
+                let pixel_width = width as u32 * bar_width;
+                if i % 2 == 0 {
+                    fill_area(&mut temp_image, (x_pos, x_pos + pixel_width), (bars_y, bars_y + 1), BLACK);
                 }
+                x_pos += pixel_width;
             }
-            x_pos += pixel_width;
+            repeat_row(&mut temp_image, bars_y, bars_y + 1..bars_y + height);
         }
 
         if let Some(line) = &gs1 {
@@ -1364,7 +1567,8 @@ impl PngRenderer {
             let font = FontRef::try_from_slice(TRIUMVIRATE).expect("Error loading font");
             let scale = PxScale::from(line.em * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0));
             let top = baseline - font.as_scaled(scale).ascent();
-            drawing::draw_text_mut(&mut temp_image, BLACK, line.x.round() as i32, top.round() as i32, scale, &font, &code.text);
+            let (x, y) = (line.x.round() as i32, top.round() as i32);
+            glyphs::draw_text(&mut temp_image, x, y, scale, &font, Some(TRIUMVIRATE), &code.text);
         } else if show_text {
             let text_x = pad as f32 + (barcode_width as f32 - text_width as f32) / 2.0;
             ip.draw(&mut temp_image, &code.text, text_x, baseline);
@@ -1450,20 +1654,26 @@ impl PngRenderer {
         // Guard bars below a line printed above stick out under the others.
         let below = if line_above { guard_ext } else { 0 };
         let total_h = (height + text_area + below).max(1);
-        let mut temp: RgbImage = ImageBuffer::from_pixel(total_w, total_h, WHITE);
+        let mut temp = white_image(total_w, total_h);
 
-        let mut x_pos = pad_l;
-        for (element, dots) in symbol.element_dots(module, ratio) {
-            if element.bar {
-                let bar_h = height + if element.guard { guard_ext } else { 0 };
-                for px in x_pos..(x_pos + dots).min(total_w) {
-                    for py in bars_y..(bars_y + bar_h).min(total_h) {
-                        temp.put_pixel(px, py, BLACK);
-                    }
-                }
+        // Rows repeat: one row of all bars copied down `height` rows, then one of the guard
+        // bars copied down over their extension.
+        let bars: Vec<_> = symbol.element_dots(module, ratio).collect();
+        let mut draw_row = |row: u32, rows: u32, guards_only: bool| {
+            if rows == 0 || row >= total_h {
+                return;
             }
-            x_pos += dots;
-        }
+            let mut x_pos = pad_l;
+            for (element, dots) in &bars {
+                if element.bar && (element.guard || !guards_only) {
+                    fill_area(&mut temp, (x_pos, x_pos + dots), (row, row + 1), BLACK);
+                }
+                x_pos += dots;
+            }
+            repeat_row(&mut temp, row, row + 1..row + rows);
+        };
+        draw_row(bars_y, height, false);
+        draw_row(bars_y + height, guard_ext, true);
 
         if show_text {
             let baseline = if line_above { ip.digit_height } else { height as f32 + text_gap + ip.digit_height };
@@ -1492,17 +1702,13 @@ impl PngRenderer {
         if w == 0 || h == 0 {
             return;
         }
-        let mut temp: RgbImage = ImageBuffer::from_pixel(w, h, WHITE);
+        let mut temp = white_image(w, h);
         for row in 0..m.height {
-            for col in 0..m.width {
-                if m.get(col, row) {
-                    for py in row * module_h..(row + 1) * module_h {
-                        for px in col * module_w..(col + 1) * module_w {
-                            temp.put_pixel(px, py, BLACK);
-                        }
-                    }
-                }
+            let py = row * module_h;
+            for (c0, c1) in runs(m.width, |col| m.get(col, row)) {
+                fill_area(&mut temp, (c0 * module_w, c1 * module_w), (py, py + 1), BLACK);
             }
+            repeat_row(&mut temp, py, py + 1..py + module_h);
         }
         self.place_bars(image, &temp, at, orientation, (0, 0, w, h));
     }
@@ -1518,16 +1724,9 @@ impl PngRenderer {
         let (x, y) = qr::top_left(x, y, code.size, module, orientation, bottom, right);
         self.note_drawn(x as i64, y as i64, side, side);
         for row in 0..code.size {
-            for col in 0..code.size {
-                if !code.get(col, row) {
-                    continue;
-                }
-                let (px, py) = (x + col * module, y + row * module);
-                for ty in py..(py + module).min(image.height()) {
-                    for tx in px..(px + module).min(image.width()) {
-                        image.put_pixel(tx, ty, BLACK);
-                    }
-                }
+            let py = y + row * module;
+            for (c0, c1) in runs(code.size, |col| code.get(col, row)) {
+                fill_area(image, (x + c0 * module, x + c1 * module), (py, py + module), BLACK);
             }
         }
     }
@@ -1542,18 +1741,19 @@ impl PngRenderer {
             return self.render_rounded_box(image, x, y, width, height, thickness, rgb_color, rounding);
         }
 
-        for t in 0..thickness {
-            let new_width = width.saturating_sub(2 * t);
-            let new_height = height.saturating_sub(2 * t);
-
-            if new_width == 0 || new_height == 0 {
-                break;
-            }
-
-            let rect = imageproc::rect::Rect::at(x as i32 + t as i32, y as i32 + t as i32)
-                .of_size(new_width, new_height);
-            drawing::draw_hollow_rect_mut(image, rect, rgb_color);
+        if thickness == 0 {
+            return;
         }
+        // A frame `thickness` dots wide, or solid when the sides meet.
+        let (x1, y1) = (x + width, y + height);
+        if width <= 2 * thickness || height <= 2 * thickness {
+            return fill_area(image, (x, x1), (y, y1), rgb_color);
+        }
+        let (inner_y0, inner_y1) = (y + thickness, y1 - thickness);
+        fill_area(image, (x, x1), (y, inner_y0), rgb_color);
+        fill_area(image, (x, x + thickness), (inner_y0, inner_y1), rgb_color);
+        fill_area(image, (x1 - thickness, x1), (inner_y0, inner_y1), rgb_color);
+        fill_area(image, (x, x1), (inner_y1, y1), rgb_color);
     }
 
     /// ^GB with corner rounding 1-8: corner radius `rounding / 8` of half the shorter side;
@@ -1587,8 +1787,12 @@ impl PngRenderer {
                 }
                 _ => 0..0,
             };
-            for px in span.filter(|px| !hole.contains(px)) {
-                image.put_pixel(px, py, color);
+            match hole.is_empty() {
+                true => fill_area(image, (span.start, span.end), (py, py + 1), color),
+                false => {
+                    fill_area(image, (span.start, hole.start.min(span.end)), (py, py + 1), color);
+                    fill_area(image, (hole.end.max(span.start), span.end), (py, py + 1), color);
+                }
             }
         }
     }
@@ -1649,9 +1853,7 @@ impl PngRenderer {
                     DiagonalDirection::RightToLeft => width as f32 - dy * slope,
                 };
             let from = left.ceil().max(0.0) as u32;
-            for px in from..(from + thickness).min(image.width()) {
-                image.put_pixel(px, py, rgb_color);
-            }
+            fill_area(image, (from, from + thickness), (py, py + 1), rgb_color);
         }
     }
 
@@ -1666,28 +1868,35 @@ impl PngRenderer {
             return;
         }
 
-        let mut temp_image: RgbImage = ImageBuffer::from_pixel(width * mag_x, height * mag_y, WHITE);
+        if self.debug {
+            self.draw_debug_box(image, x, y, width * mag_x, height * mag_y, Rgb([0, 0, 255]));
+        }
 
+        // Straight onto the page, a run of set bits at a time: only black is drawn, which is
+        // what overlaying a black and white image does. Page coordinates in u64 so dots past
+        // the edge cannot overflow.
+        let (page_w, page_h) = (image.width() as u64, image.height() as u64);
+        let mut ink = [u64::MAX, u64::MAX, 0, 0];
         for (row, row_bytes) in data.chunks(bytes_per_row as usize).take(height as usize).enumerate() {
-            for (byte_offset, byte) in row_bytes.iter().enumerate() {
-                for bit in 0..8 {
-                    if byte & (1 << (7 - bit)) != 0 {
-                        let src_x = (byte_offset * 8 + bit) as u32;
-                        for py in row as u32 * mag_y..(row as u32 + 1) * mag_y {
-                            for px in src_x * mag_x..(src_x + 1) * mag_x {
-                                temp_image.put_pixel(px, py, BLACK);
-                            }
-                        }
-                    }
+            let top = y as u64 + row as u64 * mag_y as u64;
+            if top >= page_h {
+                break;
+            }
+            let bottom = (top + mag_y as u64).min(page_h);
+            for (b0, b1) in bit_runs(row_bytes) {
+                let left = x as u64 + b0 as u64 * mag_x as u64;
+                if left >= page_w {
+                    break;
                 }
+                let right = (x as u64 + b1 as u64 * mag_x as u64).min(page_w);
+                fill_area(image, (left as u32, right as u32), (top as u32, bottom as u32), BLACK);
+                ink = [ink[0].min(left), ink[1].min(top), ink[2].max(right), ink[3].max(bottom)];
             }
         }
-
-        if self.debug {
-            self.draw_debug_box(image, x, y, temp_image.width(), temp_image.height(), Rgb([0, 0, 255]));
+        if ink[0] < ink[2] {
+            let [x0, y0, x1, y1] = ink.map(|v| v as i64);
+            self.note_drawn(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32);
         }
-
-        self.overlay_image(image, &temp_image, x, y);
     }
 
     fn line_color_to_rgb(&self, color: &LineColor) -> Rgb<u8> {
@@ -1730,7 +1939,7 @@ pub fn place_on_media(page: RgbImage, width: u32, height: u32) -> RgbImage {
         return page;
     }
     let offset = width.saturating_sub(page.width()).div_ceil(2);
-    let mut media: RgbImage = ImageBuffer::from_pixel(width, height, WHITE);
+    let mut media = white_image(width, height);
     image::imageops::replace(&mut media, &page, offset as i64, 0);
     media
 }
@@ -1750,7 +1959,13 @@ pub fn encode_png(image: &RgbImage) -> Result<Vec<u8>, image::ImageError> {
     encode_as(image, image::ImageFormat::Png)
 }
 
+/// PNGs are greyscale unless `image` has colour in it, which only debug overlays add.
 fn encode_as(image: &RgbImage, format: image::ImageFormat) -> Result<Vec<u8>, image::ImageError> {
+    if format == image::ImageFormat::Png
+        && let Some(png) = png_encode::encode_grey(image)
+    {
+        return Ok(png);
+    }
     let mut bytes = Vec::new();
     image.write_to(&mut std::io::Cursor::new(&mut bytes), format)?;
     Ok(bytes)

@@ -2473,12 +2473,15 @@ name = "png-renderer"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "crc32fast",
+ "fdeflate",
  "image",
  "imageproc",
  "qr-core",
  "qr-decode",
  "qr-encode",
  "rustybuzz",
+ "simd-adler32",
  "unicode-bidi",
  "unicode-bidi-mirroring",
  "zpl-parser",

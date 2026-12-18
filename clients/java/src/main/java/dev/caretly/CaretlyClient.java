@@ -75,10 +75,9 @@ public final class CaretlyClient {
     private final Sleeper sleeper;
 
     private CaretlyClient(Builder b) {
-        String key = b.apiKey;
-        if (key == null || key.isBlank()) {
-            key = b.env.apply(API_KEY_ENV);
-        }
+        // Only an unset (null) key reads the environment; an explicit empty key sends none, as in
+        // the other clients.
+        String key = b.apiKey != null ? b.apiKey : b.env.apply(API_KEY_ENV);
         this.apiKey = key == null || key.isBlank() ? null : key.trim();
         this.baseUrl = b.baseUrl;
         this.timeout = b.timeout;
@@ -553,9 +552,10 @@ public final class CaretlyClient {
         }
 
         /**
-         * Sets the API key, sent as {@code Authorization: Bearer <key>}. When not set, the key is
-         * read from {@code CARETLY_API_KEY}; without either, no key is sent (for self-hosted
-         * servers). Live keys start with {@code zpl_live_}, test keys with {@code zpl_test_}.
+         * Sets the API key, sent as {@code Authorization: Bearer <key>}. When not set (or set to
+         * {@code null}), the key is read from {@code CARETLY_API_KEY}; without either, or with an
+         * empty or blank key, no key is sent (for self-hosted servers). Surrounding whitespace is
+         * ignored. Live keys start with {@code zpl_live_}, test keys with {@code zpl_test_}.
          *
          * @param apiKey the key, or {@code null} to use the environment
          * @return this builder

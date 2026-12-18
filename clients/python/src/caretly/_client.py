@@ -22,6 +22,7 @@ from ._base import (
     is_retryable_transport_error,
     parse_render_response,
     retry_delay,
+    transport_cause,
 )
 from ._exceptions import CaretlyError
 from ._types import FileContent, Files, Format, RenderResult
@@ -33,8 +34,9 @@ class Client(BaseClient):
     """Synchronous client for the Caretly ZPL rendering API.
 
     Args:
-        api_key: API key (``zpl_live_…`` or ``zpl_test_…``). Defaults to the
-            ``CARETLY_API_KEY`` environment variable. Optional for self-hosted servers.
+        api_key: API key (``zpl_live_…`` or ``zpl_test_…``). When ``None``, read from the
+            ``CARETLY_API_KEY`` environment variable; an empty key sends none. Surrounding
+            whitespace is ignored. Optional for self-hosted servers.
         base_url: Server URL. Defaults to ``https://caretly.dev``.
         timeout: Per-request timeout in seconds, an ``httpx.Timeout``, or ``None`` for none.
         max_retries: How often to retry 429, 503 and connection errors
@@ -196,7 +198,7 @@ class Client(BaseClient):
         try:
             response = self._http.request(request.method, request.url, headers=request.headers, timeout=self.timeout)
         except httpx.TransportError as exc:
-            raise error_from_transport(exc) from exc
+            raise error_from_transport(exc) from transport_cause(exc)
         return is_healthy(response)
 
     def _send_render(self, request: PreparedRequest) -> RenderResult:
@@ -215,7 +217,7 @@ class Client(BaseClient):
             except httpx.TransportError as exc:
                 error = error_from_transport(exc)
                 if not is_retryable_transport_error(exc) or attempt >= self.max_retries:
-                    raise error from exc
+                    raise error from transport_cause(exc)
             else:
                 if response.is_success:
                     return parse_render_response(response)

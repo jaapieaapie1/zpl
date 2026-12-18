@@ -4,6 +4,13 @@ All notable changes to this library are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- An explicitly empty or blank `apiKey` now sends no `Authorization` header instead of reading
+  `CARETLY_API_KEY`; only an unset (`null`) key reads the environment, as in the other clients.
+
 ## [0.1.0] - 2026-10-27
 
 ### Added

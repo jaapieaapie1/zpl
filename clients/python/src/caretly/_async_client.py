@@ -22,6 +22,7 @@ from ._base import (
     is_retryable_transport_error,
     parse_render_response,
     retry_delay,
+    transport_cause,
 )
 from ._exceptions import CaretlyError
 from ._types import FileContent, Files, Format, RenderResult
@@ -160,7 +161,7 @@ class AsyncClient(BaseClient):
                 request.method, request.url, headers=request.headers, timeout=self.timeout
             )
         except httpx.TransportError as exc:
-            raise error_from_transport(exc) from exc
+            raise error_from_transport(exc) from transport_cause(exc)
         return is_healthy(response)
 
     async def _send_render(self, request: PreparedRequest) -> RenderResult:
@@ -179,7 +180,7 @@ class AsyncClient(BaseClient):
             except httpx.TransportError as exc:
                 error = error_from_transport(exc)
                 if not is_retryable_transport_error(exc) or attempt >= self.max_retries:
-                    raise error from exc
+                    raise error from transport_cause(exc)
             else:
                 if response.is_success:
                     return parse_render_response(response)

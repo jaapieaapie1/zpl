@@ -41,8 +41,10 @@ final class Client
     private readonly Closure $sleep;
 
     /**
-     * @param string|null                  $apiKey         API key; falls back to the CARETLY_API_KEY environment
-     *                                                     variable. Optional for self-hosted servers.
+     * @param string|null                  $apiKey         API key; null falls back to the CARETLY_API_KEY
+     *                                                     environment variable, an empty key sends none.
+     *                                                     Surrounding whitespace is ignored. Optional for
+     *                                                     self-hosted servers.
      * @param string                       $baseUrl        Base URL of the API.
      * @param int                          $maxRetries     Retries for 429, 503 and connection failures;
      *                                                     timeouts are never retried.
@@ -74,6 +76,15 @@ final class Client
         if ($apiKey === null) {
             $env = getenv('CARETLY_API_KEY');
             $apiKey = is_string($env) ? $env : null;
+        }
+        // Only a null key reads the environment; an empty or blank key sends none. Surrounding
+        // whitespace (a trailing newline from a file or secret store) is dropped, as the other
+        // clients do.
+        $apiKey = $apiKey === null ? null : trim($apiKey);
+        if ($apiKey !== null && $apiKey !== '' && preg_match('/^[\x20\x09\x21-\x7E\x80-\xFF]*$/D', $apiKey) !== 1) {
+            // Checked here, once, so an HTTP library never rejects the header later with an
+            // exception message that quotes it (and with it the key).
+            throw new InvalidArgumentException('apiKey contains characters that are not allowed in an HTTP header');
         }
         $this->apiKey = $apiKey === '' ? null : $apiKey;
         $this->baseUrl = rtrim($baseUrl, '/');
@@ -229,15 +240,21 @@ final class Client
         try {
             return $this->httpClient->sendRequest($request);
         } catch (NetworkExceptionInterface $e) {
-            $message = $e->getMessage();
+            $message = $this->redact($e->getMessage());
             if (preg_match('/time[d ]?\s*out|cURL error 28/i', $message) === 1) {
                 throw new TimeoutException($message, 0, $e);
             }
             throw new TransportException($message, 0, $e);
         } catch (ClientExceptionInterface $e) {
             // Not a network failure (e.g. a request the HTTP client refuses): retrying will not help.
-            throw new CaretlyException($e->getMessage(), 0, $e);
+            throw new CaretlyException($this->redact($e->getMessage()), 0, $e);
         }
+    }
+
+    /** Never copy the API key into an exception message, whatever an HTTP library puts in its own. */
+    private function redact(string $message): string
+    {
+        return $this->apiKey === null ? $message : str_replace($this->apiKey, '[redacted]', $message);
     }
 
     private static function result(ResponseInterface $response): RenderResult

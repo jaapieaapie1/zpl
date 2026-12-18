@@ -1002,3 +1002,73 @@ fn test_field_origin_ignores_minus_sign() {
     assert_eq!(result[0], Command::FieldOrigin { x: 156, y: 1257, justification: None });
     assert_eq!(result[1], Command::FieldTypeset { x: 30, y: 20, justification: None });
 }
+
+fn graphic_data(zpl: &str) -> (u32, Vec<u8>) {
+    Parser::new(zpl)
+        .parse()
+        .unwrap()
+        .into_iter()
+        .find_map(|c| match c {
+            Command::GraphicField { bytes_per_row, data, .. } | Command::DownloadGraphic { bytes_per_row, data, .. } => {
+                Some((bytes_per_row, data))
+            }
+            _ => None,
+        })
+        .expect("graphic")
+}
+
+#[test]
+fn ascii_graphic_row_commands_stop_at_the_declared_size() {
+    // Each comma used to add a row of 4294967295 bytes.
+    let (bytes_per_row, data) = graphic_data("^XA^GFA,1,1,4294967295,,,^FS^XZ");
+    assert_eq!(bytes_per_row, 99_999);
+    assert_eq!(data, [0]);
+    // Data past the declared count is dropped.
+    assert_eq!(graphic_data("^XA^GFA,2,2,1,FF:::^FS^XZ").1, [0xFF, 0xFF]);
+    assert_eq!(graphic_data("~DGR:A.GRF,2,1,FF:::").1, [0xFF, 0xFF]);
+    // No declared count: no more rows than reach the page.
+    let rows = graphic_data(&format!("^XA^GFA,0,0,1,FF{}^FS^XZ", ":".repeat(40_000))).1.len();
+    assert_eq!(rows, 32_768);
+}
+
+fn z64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(bytes).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(encoder.finish().unwrap())
+}
+
+#[test]
+fn z64_graphic_inflates_no_further_than_the_declared_size() {
+    // 4 MB of zeros deflates to a few kilobytes.
+    let bomb = z64(&vec![0u8; 4 << 20]);
+    assert!(bomb.len() < 8 << 10);
+    assert_eq!(graphic_data(&format!("^XA^GFA,100,100,10,:Z64:{bomb}:0000^FS^XZ")).1.len(), 100);
+    assert_eq!(graphic_data(&format!("~DGR:A.GRF,100,10,:Z64:{bomb}:0000")).1.len(), 100);
+    // ~DY (and an undeclared size): at most a page of rows.
+    let (_, data) = graphic_data(&format!("~DYR:A,A,G,0,1,:Z64:{bomb}:0000"));
+    assert_eq!(data.len(), 32_768);
+    // Within the declared size the data is unchanged.
+    let small = z64(&[0xAB; 300]);
+    assert_eq!(graphic_data(&format!("^XA^GFA,300,300,10,:Z64:{small}:0000^FS^XZ")).1, vec![0xAB; 300]);
+}
+
+#[test]
+fn download_object_binary_keeps_bytes() {
+    // ~DY format B: one byte per character (Latin-1 input), carets and tildes included.
+    let zpl = "~DYR:LOGO,B,G,4,1,\u{80}^~\u{ff}^XA^XZ";
+    let (bytes_per_row, data) = graphic_data(zpl);
+    assert_eq!(bytes_per_row, 1);
+    assert_eq!(data, [0x80, b'^', b'~', 0xFF]);
+    let fonts: Vec<Vec<u8>> = Parser::new("~DYE:F.TTF,B,T,3,,\u{e9}~\u{1}^XA^XZ")
+        .parse()
+        .unwrap()
+        .into_iter()
+        .filter_map(|c| match c {
+            Command::DownloadFont { data, .. } => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fonts, [vec![0xE9, b'~', 1]]);
+}

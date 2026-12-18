@@ -2056,7 +2056,7 @@ mod tests {
     #[test]
     fn graphic_field_magnification() {
         let gf = DrawInstruction::DrawGraphicField {
-            x: 0, y: 0, bytes_per_row: 1, data: vec![0x80], magnification_x: 3, magnification_y: 2,
+            x: 0, y: 0, bytes_per_row: 1, data: vec![0x80].into(), magnification_x: 3, magnification_y: 2,
         };
         let image = PngRenderer::new(10, 10).render(&[gf]);
         assert!(black(&image, 2, 1));

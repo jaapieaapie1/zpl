@@ -58,7 +58,7 @@ mod tests {
     #[test]
     fn magnifies_and_inverts_under_reverse() {
         let gf = DrawInstruction::DrawGraphicField {
-            x: 10, y: 20, bytes_per_row: 1, data: vec![0xAA, 0x55], magnification_x: 3, magnification_y: 2,
+            x: 10, y: 20, bytes_per_row: 1, data: vec![0xAA, 0x55].into(), magnification_x: 3, magnification_y: 2,
         };
         assert_eq!(crate::record::ops(&[&gf]), "8x2 10 20 24 4 0 Do\n");
         let reversed = DrawInstruction::Reverse(Box::new(gf));

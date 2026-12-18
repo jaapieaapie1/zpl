@@ -169,11 +169,12 @@ pub enum DrawInstruction {
         direction: DiagonalDirection,
     },
     /// 1-bit bitmap (^GF, ^XG, ^IM): rows of `bytes_per_row` bytes, MSB first, set bit = black.
+    /// Shared, so a stored graphic recalled many times (^XG, ^IL, ^PQ copies) is not copied.
     DrawGraphicField {
         x: u32,
         y: u32,
         bytes_per_row: u32,
-        data: Vec<u8>,
+        data: Arc<Vec<u8>>,
         magnification_x: u32,
         magnification_y: u32,
     },
@@ -214,7 +215,52 @@ impl DrawInstruction {
             | DrawInstruction::DrawGraphicField { .. } => None,
         }
     }
+
+    /// Approximate memory this instruction holds for the layout budget: the instruction
+    /// itself and its field data. Graphic data is shared (`Arc`) and charged where it is
+    /// created instead.
+    fn cost(&self) -> usize {
+        const SIZE: usize = std::mem::size_of::<DrawInstruction>();
+        match self {
+            DrawInstruction::Reverse(inner) => SIZE + inner.cost(),
+            DrawInstruction::DrawText { text: data, .. }
+            | DrawInstruction::DrawBarcode { data, .. }
+            | DrawInstruction::DrawLinear { data, .. }
+            | DrawInstruction::DrawQrCode { data, .. }
+            | DrawInstruction::DrawDataMatrix { data, .. }
+            | DrawInstruction::DrawPdf417 { data, .. }
+            | DrawInstruction::DrawAztec { data, .. }
+            | DrawInstruction::DrawSymbol { data, .. } => SIZE + data.len(),
+            _ => SIZE,
+        }
+    }
 }
+
+/// Default memory budget of one [`StateManager`]'s output, in (approximate) bytes: what is
+/// drawn, ^IS images, ^GF data and ^PQ copies together. Real labels use a tiny fraction;
+/// it stops ^IL / ^IS / ^XF / ^PQ from multiplying a small input into gigabytes.
+pub const MAX_OUTPUT_BYTES: usize = 256 << 20;
+
+/// The output outgrew the layout budget ([`MAX_OUTPUT_BYTES`]); the output was cut short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitExceeded {
+    pub limit: usize,
+}
+
+impl std::fmt::Display for LimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "label too large: its layout exceeds {} MiB (stored images, recalled formats or ^PQ copies multiply it)",
+            self.limit >> 20
+        )
+    }
+}
+
+impl std::error::Error for LimitExceeded {}
+
+/// ^XG magnification: 1 to 10 (docs/commands/zpl/XB.md, the ^XG section).
+const MAX_GRAPHIC_MAGNIFICATION: u32 = 10;
 
 /// Symbology and resolved sizes (in dots) for `DrawInstruction::DrawSymbol`.
 #[derive(Debug, Clone, PartialEq)]
@@ -450,14 +496,15 @@ pub struct StateManager {
 
     /// ^DF formats and ~DG / ~DY graphics, keyed by `stored_name`. They outlive formats.
     formats: HashMap<String, Vec<Command>>,
-    graphics: HashMap<String, (u32, Vec<u8>)>,
+    graphics: HashMap<String, (u32, Arc<Vec<u8>>)>,
     /// ^DF in progress: commands are stored until ^XZ.
     recording: Option<(String, Vec<Command>)>,
     /// ^XF in this format: the stored format is drawn at ^XZ with these ^FN values.
     recall: Option<String>,
-    field_values: HashMap<u32, String>,
+    /// ^FN values of the recalling format, each with the ^SN / ^SF that serializes it.
+    field_values: HashMap<u32, FieldValue>,
     /// While a stored format is replayed: the ^FN values supplied by the recalling format.
-    replay_values: Option<HashMap<u32, String>>,
+    replay_values: Option<HashMap<u32, FieldValue>>,
     /// ^FN data of the fields printed so far in this format, for ^FE references.
     format_values: HashMap<u32, String>,
 
@@ -469,11 +516,26 @@ pub struct StateManager {
     fonts: HashMap<String, Arc<Vec<u8>>>,
     font_aliases: HashMap<char, String>,
 
-    /// ^IS images (the drawing of a whole format) and the pending save of this format.
-    images: HashMap<String, Vec<DrawInstruction>>,
+    /// ^IS images (the drawing of a whole format, with its budget cost) and the pending
+    /// save of this format.
+    images: HashMap<String, (Vec<DrawInstruction>, usize)>,
     save_image: Option<(String, bool)>,
-    /// Index of this format's first instruction in the output.
+    /// Index of this format's first instruction in the output, and `out_cost` there.
     format_start: usize,
+    format_start_cost: usize,
+
+    /// Layout budget (see [`MAX_OUTPUT_BYTES`]): cost of the instructions in the output,
+    /// of the ^IS images, and of ^GF data created. Checked in O(1) as things are added.
+    max_output_bytes: usize,
+    out_cost: usize,
+    images_cost: usize,
+    graphic_bytes: usize,
+    /// ^PQ copies made by `process_pages`.
+    copies_cost: usize,
+    /// `out_cost` at the last page break, for the cost of a page's ^PQ copies.
+    page_start_cost: usize,
+    /// Set when the budget ran out; nothing more is processed.
+    limit_exceeded: Option<LimitExceeded>,
 
     /// ^PQ total labels and replicates of each serial number, for this format.
     quantity: u32,
@@ -481,6 +543,14 @@ pub struct StateManager {
     /// Where each label ends, recorded only by [`StateManager::process_pages`].
     page_log: Option<PageLog>,
     max_pages: usize,
+}
+
+/// ^FN data a format supplies to the format it recalls (^XF), with the ^SN / ^SF that
+/// serializes it.
+#[derive(Debug, Clone)]
+struct FieldValue {
+    data: String,
+    serial: Option<Serial>,
 }
 
 /// ^GS symbols by field data character.
@@ -652,6 +722,15 @@ impl StateManager {
             images: HashMap::new(),
             save_image: None,
             format_start: 0,
+            format_start_cost: 0,
+
+            max_output_bytes: MAX_OUTPUT_BYTES,
+            out_cost: 0,
+            images_cost: 0,
+            graphic_bytes: 0,
+            copies_cost: 0,
+            page_start_cost: 0,
+            limit_exceeded: None,
 
             quantity: 1,
             replicates: 1,
@@ -693,12 +772,61 @@ impl StateManager {
         self.max_pages = max_pages.max(1);
     }
 
+    /// Like [`StateManager::process_pages`], but fails when the label outgrows the layout
+    /// budget ([`MAX_OUTPUT_BYTES`], see [`StateManager::set_max_output_bytes`]).
+    pub fn try_process_pages(&mut self, commands: Vec<Command>) -> Result<Vec<Page>, LimitExceeded> {
+        let pages = self.process_pages(commands);
+        match self.limit_exceeded {
+            Some(e) => Err(e),
+            None => Ok(pages),
+        }
+    }
+
+    /// Caps the (approximate) memory the output may take, ^IS images and ^PQ copies
+    /// included. Past it processing stops and [`StateManager::limit_exceeded`] is set.
+    /// Defaults to [`MAX_OUTPUT_BYTES`].
+    pub fn set_max_output_bytes(&mut self, bytes: usize) {
+        self.max_output_bytes = bytes;
+    }
+
+    /// Layout budget used so far (approximate bytes): for sharing one budget between
+    /// several state managers via [`StateManager::set_max_output_bytes`].
+    pub fn output_bytes(&self) -> usize {
+        self.out_cost + self.images_cost + self.graphic_bytes + self.copies_cost
+    }
+
+    /// Set once the output outgrew the layout budget: what was returned is cut short.
+    pub fn limit_exceeded(&self) -> Option<LimitExceeded> {
+        self.limit_exceeded
+    }
+
+    /// Takes `cost` more bytes from the layout budget, or records that it ran out.
+    fn charge(&mut self, cost: usize) -> bool {
+        if self.limit_exceeded.is_some() {
+            return false;
+        }
+        if self.output_bytes().saturating_add(cost) > self.max_output_bytes {
+            self.limit_exceeded = Some(LimitExceeded { limit: self.max_output_bytes });
+            return false;
+        }
+        true
+    }
+
     /// Ends the page log started by `process_pages`, cutting `out` and the parallel `extra`
     /// into pages. Anything drawn after the last ^XZ is a final page.
     fn paginate<T: Clone>(&mut self, out: Vec<DrawInstruction>, extra: Vec<T>) -> Vec<(Page, Vec<T>)> {
         let mut log = self.page_log.take().unwrap_or_default();
-        log.page_break(out.len(), self.page_setup(), self.quantity, self.replicates);
-        log.paginate(out, extra, self.page_setup(), self.max_pages)
+        let page_cost = self.out_cost.saturating_sub(self.page_start_cost);
+        log.page_break(out.len(), self.page_setup(), self.quantity, self.replicates, page_cost);
+        self.page_start_cost = self.out_cost;
+        let available = self.max_output_bytes.saturating_sub(self.output_bytes());
+        let mut budget = available;
+        let (pages, clipped) = log.paginate(out, extra, self.page_setup(), self.max_pages, &mut budget);
+        self.copies_cost += available - budget;
+        if clipped && self.limit_exceeded.is_none() {
+            self.limit_exceeded = Some(LimitExceeded { limit: self.max_output_bytes });
+        }
+        pages
     }
 
     /// Sets the real-time clock used by ^FC fields to `secs` since the Unix epoch, in
@@ -765,10 +893,15 @@ impl StateManager {
         }
     }
 
-    fn emit(&self, out: &mut Vec<DrawInstruction>, instruction: DrawInstruction) {
-        if self.field.reverse || self.label_reverse {
-            out.push(DrawInstruction::Reverse(Box::new(instruction)));
+    fn emit(&mut self, out: &mut Vec<DrawInstruction>, instruction: DrawInstruction) {
+        let instruction = if self.field.reverse || self.label_reverse {
+            DrawInstruction::Reverse(Box::new(instruction))
         } else {
+            instruction
+        };
+        let cost = instruction.cost();
+        if self.charge(cost) {
+            self.out_cost += cost;
             out.push(instruction);
         }
     }
@@ -796,6 +929,10 @@ impl StateManager {
     }
 
     fn process_command(&mut self, command: Command, out: &mut Vec<DrawInstruction>) {
+        // Out of budget: the render fails, so don't spend more time on it.
+        if self.limit_exceeded.is_some() {
+            return;
+        }
         if let Some((_, stored)) = &mut self.recording {
             if command != Command::EndFormat {
                 stored.push(command);
@@ -807,13 +944,17 @@ impl StateManager {
             Command::StartFormat => {
                 self.reset_format_state();
                 self.format_start = out.len();
+                self.format_start_cost = self.out_cost;
             }
             Command::EndFormat => {
                 self.end_format(out);
                 self.format_start = out.len();
+                self.format_start_cost = self.out_cost;
                 let setup = self.page_setup();
+                let page_cost = self.out_cost.saturating_sub(self.page_start_cost);
+                self.page_start_cost = self.out_cost;
                 if let Some(log) = &mut self.page_log {
-                    log.page_break(out.len(), setup, self.quantity, self.replicates);
+                    log.page_break(out.len(), setup, self.quantity, self.replicates, page_cost);
                 }
             }
 
@@ -924,7 +1065,10 @@ impl StateManager {
                 };
                 if let Some(ind) = self.field.embed {
                     data = embed_fields(&data, ind, |n| {
-                        self.format_values.get(&n).or_else(|| self.replay_values.as_ref()?.get(&n)).cloned()
+                        self.format_values
+                            .get(&n)
+                            .or_else(|| Some(&self.replay_values.as_ref()?.get(&n)?.data))
+                            .cloned()
                     });
                 }
                 if let Some((primary, secondary, tertiary)) = self.field.clock {
@@ -958,8 +1102,13 @@ impl StateManager {
             Command::ImageSave { name, print } => self.save_image = Some((stored_name(&name), print)),
             Command::ImageLoad { name } => {
                 let name = stored_name(&name);
-                if let Some(image) = self.images.get(&name) {
-                    out.extend(image.iter().cloned());
+                if let Some(cost) = self.images.get(&name).map(|&(_, cost)| cost) {
+                    // Refused when it would outgrow the budget: ^IL of ^IS images of
+                    // ^IL copies multiplies the drawing with every format.
+                    if self.charge(cost) {
+                        out.extend(self.images[&name].0.iter().cloned());
+                        self.out_cost += cost;
+                    }
                 } else if let Some((bytes_per_row, data)) = self.graphics.get(&name).cloned() {
                     // ^IS images and ~DG graphics are both .GRF files on a printer, so ^IL
                     // also loads a downloaded graphic, always at ^FO0,0 (IL.md).
@@ -1168,11 +1317,15 @@ impl StateManager {
             }
 
             Command::GraphicField { bytes_per_row, data, .. } => {
-                self.emit_graphic(out, bytes_per_row, data, 1, 1);
+                // Fresh data (a replayed ^DF copies its ^GF): charged once, shared after.
+                if self.charge(data.len()) {
+                    self.graphic_bytes += data.len();
+                    self.emit_graphic(out, bytes_per_row, Arc::new(data), 1, 1);
+                }
             }
 
             Command::DownloadGraphic { name, bytes_per_row, data } => {
-                self.graphics.insert(stored_name(&name), (bytes_per_row, data));
+                self.graphics.insert(stored_name(&name), (bytes_per_row, Arc::new(data)));
             }
 
             Command::RecallGraphic { name, magnification_x, magnification_y } => {
@@ -1209,13 +1362,14 @@ impl StateManager {
         self.fonts.get(self.font_aliases.get(&letter.to_ascii_uppercase())?).cloned()
     }
 
-    fn emit_graphic(&self, out: &mut Vec<DrawInstruction>, bytes_per_row: u32, data: Vec<u8>, mx: u32, my: u32) {
+    fn emit_graphic(&mut self, out: &mut Vec<DrawInstruction>, bytes_per_row: u32, data: Arc<Vec<u8>>, mx: u32, my: u32) {
         if bytes_per_row == 0 {
             return;
         }
-        let (mx, my) = (mx.max(1), my.max(1));
-        let rows = data.len().div_ceil(bytes_per_row as usize) as u32;
-        let (x, y) = self.sized_graphic_origin(bytes_per_row * 8 * mx, rows * my);
+        let (mx, my) = (mx.clamp(1, MAX_GRAPHIC_MAGNIFICATION), my.clamp(1, MAX_GRAPHIC_MAGNIFICATION));
+        let rows = u32::try_from(data.len().div_ceil(bytes_per_row as usize)).unwrap_or(u32::MAX);
+        let width = bytes_per_row.saturating_mul(8).saturating_mul(mx);
+        let (x, y) = self.sized_graphic_origin(width, rows.saturating_mul(my));
         self.emit(
             out,
             DrawInstruction::DrawGraphicField { x, y, bytes_per_row, data, magnification_x: mx, magnification_y: my },
@@ -1226,18 +1380,26 @@ impl StateManager {
         // While a format recalls a stored one, its ^FN fields only supply data.
         if let (Some(number), Some(_)) = (field.number, &self.recall) {
             if let Some(data) = field.data {
-                self.field_values.insert(number, data);
+                self.field_values.insert(number, FieldValue { data, serial: field.serial });
             }
             return;
         }
         let replayed = field.number.and_then(|n| self.replay_values.as_ref()?.get(&n).cloned());
-        let Some(data) = replayed.or(field.data) else { return };
+        // A recalled value serialized by the recalling format (^FN1^SN...) counts up as if
+        // the stored field had the ^SN itself.
+        let (data, serial) = match replayed {
+            Some(FieldValue { data, serial }) => (data, serial.or(field.serial)),
+            None => match field.data {
+                Some(data) => (data, field.serial),
+                None => return,
+            },
+        };
         if let Some(n) = field.number {
             self.format_values.insert(n, data.clone());
         }
 
         // ^GS data picks symbols rather than printing; it isn't serialized.
-        let serial = field.serial.filter(|_| !matches!(field.mode, FieldMode::GraphicSymbol { .. }));
+        let serial = serial.filter(|_| !matches!(field.mode, FieldMode::GraphicSymbol { .. }));
         // The first label prints serial number 0 (^SN without leading zeros blanks them).
         let data = match serial {
             Some(serial) => {
@@ -1407,8 +1569,22 @@ impl StateManager {
         }
         if let Some((name, print)) = self.save_image.take() {
             let start = self.format_start.min(out.len());
-            let image = if print { out[start..].to_vec() } else { out.split_off(start) };
-            self.images.insert(name, image);
+            let cost = self.out_cost.saturating_sub(self.format_start_cost);
+            // Replacing an image frees its budget first.
+            if let Some((_, old)) = self.images.remove(&name) {
+                self.images_cost -= old;
+            }
+            let image = if print {
+                if !self.charge(cost) {
+                    return;
+                }
+                out[start..].to_vec()
+            } else {
+                self.out_cost -= cost;
+                out.split_off(start)
+            };
+            self.images_cost += cost;
+            self.images.insert(name, (image, cost));
         }
     }
 
@@ -1518,11 +1694,108 @@ mod tests {
                 x: 5,
                 y: 5,
                 bytes_per_row: 1,
-                data: vec![0xFF, 0x00],
+                data: Arc::new(vec![0xFF, 0x00]),
                 magnification_x: 2,
                 magnification_y: 3
             }]
         );
+    }
+
+    #[test]
+    fn graphic_magnification_is_clamped() {
+        // ^XG magnification is 1 to 10; a huge one must neither overflow nor blow up the size.
+        let ins = run("~DGR:LOGO.GRF,2,1,FF00^XA^FO5,5^XGR:LOGO.GRF,4000000000,0^FS^XZ");
+        assert!(matches!(ins[0], DrawInstruction::DrawGraphicField { magnification_x: 10, magnification_y: 1, .. }));
+        // Right-justified: the width is computed without overflowing.
+        let ins = run("~DGR:LOGO.GRF,2,1,FF00^XA^FO100,5,1^XGR:LOGO.GRF,99,99^FS^XZ");
+        assert!(matches!(ins[0], DrawInstruction::DrawGraphicField { x: 20, magnification_x: 10, magnification_y: 10, .. }));
+    }
+
+    #[test]
+    fn recalled_graphics_share_their_data() {
+        let ins = run("~DGR:LOGO.GRF,2,1,FF00^XA^FO5,5^XGR:LOGO.GRF^FS^FO9,9^XGR:LOGO.GRF^FS^XZ");
+        let data: Vec<_> = ins
+            .iter()
+            .map(|i| match i {
+                DrawInstruction::DrawGraphicField { data, .. } => data.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert!(Arc::ptr_eq(&data[0], &data[1]));
+    }
+
+    /// `^ISA` of a box, then `rounds` formats that each load the image `loads` times and
+    /// save the result back: the drawing multiplies by `loads` per round.
+    fn image_bomb(rounds: usize, loads: usize) -> String {
+        let mut zpl = String::from("^XA^FO0,0^GB1,1,1^FS^ISA,N^XZ");
+        for _ in 0..rounds {
+            zpl.push_str("^XA");
+            zpl.push_str(&"^ILA".repeat(loads));
+            zpl.push_str("^ISA,N^XZ");
+        }
+        zpl.push_str("^XA^ILA^XZ");
+        zpl
+    }
+
+    #[test]
+    fn image_reloading_is_bounded() {
+        // 10^9 boxes unbounded; here a 1 MiB budget stops it after a few rounds.
+        let mut state = StateManager::new();
+        state.set_max_output_bytes(1 << 20);
+        let result = state.try_process_pages(Parser::new(&image_bomb(9, 10)).parse().unwrap());
+        assert_eq!(result, Err(LimitExceeded { limit: 1 << 20 }));
+        // Within the budget the same input works.
+        let pages = StateManager::new().try_process_pages(Parser::new(&image_bomb(3, 10)).parse().unwrap()).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].instructions.len(), 1000);
+    }
+
+    #[test]
+    fn image_budget_is_freed_when_replaced() {
+        // Saving the same name over and over keeps one image's worth of budget.
+        let mut zpl = String::new();
+        for _ in 0..200 {
+            zpl.push_str("^XA^FO0,0^FDabcdefghij^FS^ISA,N^XZ");
+        }
+        zpl.push_str("^XA^ILA^XZ");
+        let mut state = StateManager::new();
+        state.set_max_output_bytes(10 * (std::mem::size_of::<DrawInstruction>() + 10));
+        let pages = state.try_process_pages(Parser::new(&zpl).parse().unwrap()).unwrap();
+        assert_eq!(page_texts(&pages), [vec!["abcdefghij"]]);
+    }
+
+    #[test]
+    fn format_replays_are_bounded() {
+        let mut zpl = String::from("^XA^DFR:T.ZPL^FS^FO0,0^GFA,4,4,1,FFFFFFFF^FS^FO0,0^FDx^FS^XZ");
+        zpl.push_str(&"^XA^XFR:T.ZPL^FS^XZ".repeat(1000));
+        let mut state = StateManager::new();
+        state.set_max_output_bytes(64 << 10);
+        let result = state.try_process_pages(Parser::new(&zpl).parse().unwrap());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn print_quantity_is_bounded_before_copying() {
+        let mut state = StateManager::new();
+        let one = std::mem::size_of::<DrawInstruction>() + 1;
+        state.set_max_output_bytes(10 * one);
+        let pages = state.process_pages(Parser::new("^XA^FO1,1^FDa^FS^PQ100^XZ").parse().unwrap());
+        assert_eq!(pages.len(), 10);
+        assert!(state.limit_exceeded().is_some());
+        // Graphic data is shared between copies and not charged per copy.
+        let mut state = StateManager::new();
+        state.set_max_output_bytes(1 << 20);
+        let zpl = format!("^XA^FO0,0^GFA,{0},{0},100,{1}^FS^PQ500^XZ", 200_000, "0".repeat(400_000));
+        let pages = state.try_process_pages(Parser::new(&zpl).parse().unwrap()).unwrap();
+        assert_eq!(pages.len(), 500);
+    }
+
+    #[test]
+    fn recalled_field_keeps_its_serial_number() {
+        let zpl = "^XA^DFR:T.ZPL^FS^FO10,10^FN1^FS^XZ^XA^XFR:T.ZPL^FS^FN1^SN0001,1,Y^FS^PQ3^XZ";
+        assert_eq!(page_texts(&pages(zpl)), [vec!["0001"], vec!["0002"], vec!["0003"]]);
+        let zpl = "^XA^DFR:T.ZPL^FS^FO10,10^FN1^FS^XZ^XA^XFR:T.ZPL^FS^FN1^FDA01^SFAD,1^FS^PQ2^XZ";
+        assert_eq!(page_texts(&pages(zpl)), [vec!["A01"], vec!["A02"]]);
     }
 
     #[test]

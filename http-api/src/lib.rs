@@ -70,7 +70,7 @@ use tower_http::map_request_body::MapRequestBodyLayer;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 use zpl_parser::Parser;
-use zpl_state_manager::{StateManager, DEFAULT_DPMM, DPMM_VALUES, MAX_PAGES};
+use zpl_state_manager::{StateManager, DEFAULT_DPMM, DPMM_VALUES, MAX_OUTPUT_BYTES, MAX_PAGES};
 
 /// Largest accepted ZPL body, after decompression. A label that is one big ~DG bitmap is
 /// ~40-90 KB, so this fits a batch of about a thousand of them.
@@ -167,6 +167,8 @@ pub enum RenderError {
     Encode(String),
     /// The requested PNG or SVG page (1-based) does not exist.
     NoSuchPage { page: usize, page_count: usize },
+    /// The layout outgrew its memory budget (^IL / ^XF / ^PQ multiplying a small input).
+    TooLarge(String),
 }
 
 /// Parses, lays out and renders `zpl` for a `dpmm` dots/mm printer, timing each stage.
@@ -215,6 +217,8 @@ fn render_documents(
     // A fresh StateManager per file: one file's printer state must not leak into the next.
     let mut pages = Vec::new();
     let mut file_page_counts = Vec::with_capacity(parsed.len());
+    // One layout budget for the whole request, like the page cap.
+    let mut layout_budget = MAX_OUTPUT_BYTES;
     for commands in parsed {
         let remaining = MAX_PAGES - pages.len();
         if remaining == 0 {
@@ -224,7 +228,9 @@ fn render_documents(
         let mut state = StateManager::new();
         state.set_dpmm(dpmm);
         state.set_max_pages(remaining);
-        let file_pages = state.process_pages(commands);
+        state.set_max_output_bytes(layout_budget);
+        let file_pages = state.try_process_pages(commands).map_err(|e| RenderError::TooLarge(e.to_string()))?;
+        layout_budget -= state.output_bytes().min(layout_budget);
         file_page_counts.push(file_pages.len());
         pages.extend(file_pages);
     }
@@ -497,6 +503,7 @@ async fn render(
         Ok(Err(RenderError::NoSuchPage { page, page_count })) => {
             return error(StatusCode::BAD_REQUEST, format!("page {page} out of range; the label has {page_count} page(s)"))
         }
+        Ok(Err(RenderError::TooLarge(message))) => return error(StatusCode::UNPROCESSABLE_ENTITY, message),
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, format!("render task failed: {e}")),
     };
 
@@ -933,6 +940,18 @@ mod tests {
         assert_eq!(post("/render?format=gif", LABEL).await.status(), StatusCode::BAD_REQUEST);
         let huge = vec![b'A'; MAX_BODY_BYTES + 1];
         assert_eq!(post("/render", huge).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn rejects_label_that_multiplies_itself() {
+        // ^IL of an ^IS image of ^IL copies: 10^9 boxes from a few hundred bytes.
+        let mut zpl = String::from("^XA^FO0,0^GB1,1,1^FS^ISA,N^XZ");
+        for _ in 0..9 {
+            zpl.push_str(&format!("^XA{}^ISA,N^XZ", "^ILA".repeat(10)));
+        }
+        zpl.push_str("^XA^ILA^XZ");
+        assert!(matches!(render_label(&zpl, Format::Pdf, 1, 8), Err(RenderError::TooLarge(_))));
+        assert_eq!(post("/render", zpl).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     fn page_count(response: &Response) -> &str {

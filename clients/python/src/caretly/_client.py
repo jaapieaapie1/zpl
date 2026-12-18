@@ -15,8 +15,8 @@ from ._base import (
     BaseClient,
     PreparedRequest,
     TimeoutTypes,
+    chained_transport_error,
     error_from_response,
-    error_from_transport,
     is_healthy,
     is_retryable_error,
     is_retryable_transport_error,
@@ -33,8 +33,9 @@ class Client(BaseClient):
     """Synchronous client for the Caretly ZPL rendering API.
 
     Args:
-        api_key: API key (``zpl_live_…`` or ``zpl_test_…``). Defaults to the
-            ``CARETLY_API_KEY`` environment variable. Optional for self-hosted servers.
+        api_key: API key (``zpl_live_…`` or ``zpl_test_…``). When ``None``, read from the
+            ``CARETLY_API_KEY`` environment variable; an empty key sends none. Surrounding
+            whitespace is ignored. Optional for self-hosted servers.
         base_url: Server URL. Defaults to ``https://caretly.dev``.
         timeout: Per-request timeout in seconds, an ``httpx.Timeout``, or ``None`` for none.
         max_retries: How often to retry 429, 503 and connection errors
@@ -196,13 +197,17 @@ class Client(BaseClient):
         try:
             response = self._http.request(request.method, request.url, headers=request.headers, timeout=self.timeout)
         except httpx.TransportError as exc:
-            raise error_from_transport(exc) from exc
-        return is_healthy(response)
+            failure = chained_transport_error(exc)
+        else:
+            return is_healthy(response)
+        # Raised outside the except block so it carries no __context__ (see chained_transport_error).
+        raise failure
 
     def _send_render(self, request: PreparedRequest) -> RenderResult:
         attempt = 0
         while True:
             error: CaretlyError
+            failure: Optional[CaretlyError] = None
             try:
                 response = self._http.request(
                     request.method,
@@ -213,14 +218,17 @@ class Client(BaseClient):
                     timeout=self.timeout,
                 )
             except httpx.TransportError as exc:
-                error = error_from_transport(exc)
+                error = chained_transport_error(exc)
                 if not is_retryable_transport_error(exc) or attempt >= self.max_retries:
-                    raise error from exc
+                    failure = error
             else:
                 if response.is_success:
                     return parse_render_response(response)
                 error = error_from_response(response)
                 if not is_retryable_error(error) or attempt >= self.max_retries:
                     raise error
+            if failure is not None:
+                # Raised outside the except block so it carries no __context__.
+                raise failure
             self._sleep(retry_delay(attempt, error))
             attempt += 1

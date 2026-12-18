@@ -4,6 +4,10 @@ name: Publish Node client
 # pushed. Authenticates with npm trusted publishing (OIDC), so no npm token is stored;
 # npm also attaches provenance. The trusted publisher on npmjs.com must name this
 # repository and this workflow file.
+#
+# Building and testing run in a job without id-token, so neither dependency install
+# scripts nor the tests can mint the OIDC token. The publish job is the only one that can,
+# and it runs no project or dependency code: it publishes the tarball the build job packed.
 
 on:
   push:
@@ -11,10 +15,9 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -22,13 +25,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # Trusted publishing needs npm 11.5.1 or newer, which Node 24 ships.
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
-
-      - run: npm ci
 
       - name: Check the tag matches package.json
         run: |
@@ -38,5 +37,38 @@ jobs:
             exit 1
           }
 
-      # prepublishOnly runs the typecheck, the tests and the package lint.
-      - run: npm publish
+      # No dependency needs its install script (esbuild finds its binary through its
+      # optional platform package).
+      - run: npm ci --ignore-scripts
+
+      # The checks `npm publish` would run as prepublishOnly: typecheck, tests, package lint.
+      - run: npm run prepublishOnly
+
+      - run: npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+
+  # Publishing runs in its own job, the only one that can get an npm token.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      # Trusted publishing needs npm 11.5.1 or newer, which Node 24 ships.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: package
+          path: package
+
+      # Publishing a tarball runs none of its lifecycle scripts; --ignore-scripts makes sure.
+      - run: npm publish --ignore-scripts --access public package/*.tgz

@@ -265,24 +265,39 @@ fn features(layout: &TextLayout, script: rustybuzz::Script) -> Vec<Feature> {
     tags.iter().map(|t| Feature::new(Tag::from_bytes(t), 0, 0..u32::MAX as usize - 1)).collect()
 }
 
-/// Draws `line` with its left edge at `x` and baseline at `baseline` (y down).
-pub(crate) fn draw_line(image: &mut RgbImage, primary: &LayoutFont, line: &Line, x: f32, baseline: f32) {
+/// Draws `line` with its left edge at `x` and baseline at `baseline` (y down), every pixel
+/// moved by `-(ox, oy)` (where `image` is a window of a larger one).
+pub(crate) fn draw_line(image: &mut RgbImage, primary: &LayoutFont, line: &Line, x: f32, baseline: f32, (ox, oy): (i32, i32)) {
     let fallback = fallback_font();
     let fallback_scale = line.fallback_scale;
     let (w, h) = (image.width() as i32, image.height() as i32);
+    let mut ink = |px: i32, py: i32, coverage: f32| {
+        if px < 0 || py < 0 || px >= w || py >= h || coverage <= 0.0 {
+            return;
+        }
+        let pixel = image.get_pixel_mut(px as u32, py as u32);
+        let ink = (coverage.min(1.0) * 255.0) as u8;
+        *pixel = Rgb(pixel.0.map(|v| v.saturating_sub(ink)));
+    };
     for g in &line.glyphs {
         let (font, scale) = if g.font == 0 { (&primary.font, primary.scale) } else { (fallback, fallback_scale) };
         let glyph = g.id.with_scale_and_position(scale, point(x + g.x, baseline + g.dy));
+        // Glyphs far larger than the image: only the part on it (see `glyphs::draw_clipped`).
+        if crate::glyphs::large(scale) {
+            let Some(outline) = font.outline(glyph.id) else { continue };
+            let factor = font.as_scaled(scale).scale_factor();
+            let offset = (-(ox as i64), -(oy as i64));
+            if crate::glyphs::needs_clipping(&outline, factor, glyph.position, offset, (w as u32, h as u32)) {
+                crate::glyphs::draw_clipped(&outline, factor, glyph.position, offset, (w as u32, h as u32), |px, py, v| {
+                    ink(px as i32, py as i32, v)
+                });
+                continue;
+            }
+        }
         let Some(outline) = font.outline_glyph(glyph) else { continue };
         let bounds = outline.px_bounds();
         outline.draw(|px, py, coverage| {
-            let (px, py) = (bounds.min.x as i32 + px as i32, bounds.min.y as i32 + py as i32);
-            if px < 0 || py < 0 || px >= w || py >= h || coverage <= 0.0 {
-                return;
-            }
-            let pixel = image.get_pixel_mut(px as u32, py as u32);
-            let ink = (coverage.min(1.0) * 255.0) as u8;
-            *pixel = Rgb(pixel.0.map(|v| v.saturating_sub(ink)));
+            ink(bounds.min.x as i32 + px as i32 - ox, bounds.min.y as i32 + py as i32 - oy, coverage)
         });
     }
 }

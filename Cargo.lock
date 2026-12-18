@@ -2473,6 +2473,7 @@ name = "png-renderer"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "ab_glyph_rasterizer",
  "crc32fast",
  "fdeflate",
  "image",
@@ -4508,6 +4509,8 @@ dependencies = [
  "flate2",
  "futures-util",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "image",
  "lapin",
  "libc",
@@ -4525,6 +4528,7 @@ dependencies = [
  "tokio",
  "tower",
  "tower-http",
+ "tower-service",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",

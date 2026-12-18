@@ -100,7 +100,8 @@ fn gs1_element_string(s: &str) -> Result<(Vec<u8>, String), SymbolError> {
         Some(b'(') => (b'(', b')'),
         Some(b'[') => (b'[', b']'),
         _ => {
-            let raw: Vec<u8> = b.strip_prefix(&[FNC1]).unwrap_or(b).to_vec();
+            let mut raw: Vec<u8> = b.strip_prefix(&[FNC1]).unwrap_or(b).to_vec();
+            strip_trailing_fnc1(&mut raw);
             let hri = raw
                 .iter()
                 .filter(|&&c| c != FNC1)
@@ -150,7 +151,15 @@ fn gs1_element_string(s: &str) -> Result<(Vec<u8>, String), SymbolError> {
         hri.push_str(&s[close_at + 1..end]);
         i = end;
     }
+    strip_trailing_fnc1(&mut out);
     Ok((out, hri))
+}
+
+/// Drop FNC1s at the end of a reduced GS1 string: there they only terminate the data.
+fn strip_trailing_fnc1(s: &mut Vec<u8>) {
+    while s.last() == Some(&FNC1) {
+        s.pop();
+    }
 }
 
 /// The AI of the last element in a human readable string built by `gs1_element_string`.
@@ -237,6 +246,9 @@ fn general_field(
                         push_bits(bits, 11 * digit(c) + digit(f[i + 1]) + 8, 7);
                         i += 2;
                     }
+                } else if c == FNC1 {
+                    // A final FNC1 only terminates the data: nothing to encode.
+                    i += 1;
                 } else if ty != Gf::Numeric {
                     push_bits(bits, 0, 4);
                     mode = Gf::Alpha;
@@ -1322,5 +1334,30 @@ mod tests {
                 "0001000000000000000000000000000000000000000000000000010",
             ],
         );
+    }
+
+    #[test]
+    fn trailing_fnc1_in_2d_data() {
+        // A trailing FNC1 is a redundant terminator: it must neither panic (lone FNC1 as the
+        // odd last digit) nor change the symbol.
+        for (with, without) in [
+            ("03600029145|1012\u{1D}", "03600029145|1012"),
+            ("03600029145|(10)12\u{1D}", "03600029145|(10)12"),
+            ("03600029145|\u{1D}1012\u{1D}\u{1D}", "03600029145|1012"),
+            ("03600029145|(10)ABC\u{1D}", "03600029145|(10)ABC"),
+        ] {
+            assert_eq!(
+                encode(CompositeLinear::UpcA, with, 22).unwrap().symbol,
+                encode(CompositeLinear::UpcA, without, 22).unwrap().symbol,
+                "{with:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lone_fnc1_never_last_digit() {
+        let mut bits = Vec::new();
+        let (_, last) = general_field(&[b'1', b'2', FNC1], Gf::Numeric, &mut bits).unwrap();
+        assert_eq!(last, None);
     }
 }

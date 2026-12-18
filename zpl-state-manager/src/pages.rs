@@ -169,6 +169,8 @@ struct Break {
     quantity: u32,
     replicates: u32,
     slots: Vec<Slot>,
+    /// Layout budget cost of one copy.
+    cost: usize,
 }
 
 /// Recorded while processing: where each format ended, and its serialized fields.
@@ -185,22 +187,25 @@ impl PageLog {
     }
 
     /// Ends a format whose output runs up to `end`.
-    pub(crate) fn page_break(&mut self, end: usize, setup: PageSetup, quantity: u32, replicates: u32) {
+    pub(crate) fn page_break(&mut self, end: usize, setup: PageSetup, quantity: u32, replicates: u32, cost: usize) {
         let mut slots = std::mem::take(&mut self.slots);
         // ^IS without printing takes the format's drawing back out.
         slots.retain(|slot| slot.index < end);
-        self.breaks.push(Break { end, setup, quantity, replicates, slots });
+        self.breaks.push(Break { end, setup, quantity, replicates, slots, cost });
     }
 
     /// Cuts `out` and the parallel `extra` (one entry per instruction) into pages, skipping
     /// formats that drew nothing. Returns a blank `fallback` page if nothing was drawn.
+    /// ^PQ copies take their cost out of `budget`; `true` if they were cut short for it.
     pub(crate) fn paginate<T: Clone>(
         self,
         out: Vec<DrawInstruction>,
         extra: Vec<T>,
         fallback: PageSetup,
         max_pages: usize,
-    ) -> Vec<(Page, Vec<T>)> {
+        budget: &mut usize,
+    ) -> (Vec<(Page, Vec<T>)>, bool) {
+        let mut clipped = false;
         let mut pages: Vec<(Page, Vec<T>)> = Vec::new();
         let mut out = out.into_iter();
         let mut extra = extra.into_iter();
@@ -217,7 +222,16 @@ impl PageLog {
             let instructions: Vec<_> = out.by_ref().take(len).collect();
             let sources: Vec<_> = extra.by_ref().take(len).collect();
             let first = pages.len();
-            let copies = (b.quantity as usize).min(max_pages - first);
+            let mut copies = (b.quantity as usize).min(max_pages - first);
+            // Checked before any copy is made, so ^PQ cannot exhaust memory.
+            if b.cost > 0 && copies > 1 {
+                let affordable = *budget / b.cost;
+                if copies - 1 > affordable {
+                    copies = affordable + 1;
+                    clipped = true;
+                }
+                *budget -= (copies - 1) * b.cost;
+            }
             pages.push((Page { instructions, setup: b.setup }, sources));
 
             for copy in 1..copies {
@@ -240,7 +254,7 @@ impl PageLog {
         if pages.is_empty() {
             pages.push((Page { instructions: Vec::new(), setup: fallback }, Vec::new()));
         }
-        pages
+        (pages, clipped)
     }
 }
 

@@ -16,6 +16,8 @@ imageproc = "0.25"
 qr-encode = { git = "https://github.com/jaapieaapie1/qrcode.git", rev = "2968749a95e03f715b2686bc1a7f44a59d6bf390", default-features = false }
 qr-core = { git = "https://github.com/jaapieaapie1/qrcode.git", rev = "2968749a95e03f715b2686bc1a7f44a59d6bf390", default-features = false }
 ab_glyph = "0.2"
+# Rasterizes only the visible part of glyphs larger than the page (src/glyphs.rs).
+ab_glyph_rasterizer = "0.1"
 # Greyscale PNG writer (src/png_encode.rs, src/deflate.rs).
 fdeflate = "0.3"
 crc32fast = "1"

@@ -14,7 +14,8 @@
 //! `clock` is the printer clock for ^FC fields, in seconds since the Unix epoch in local
 //! time; the browser has no system clock reachable from `wasm32-unknown-unknown`.
 //! Source positions are in UTF-16 code units, so they index straight into a JavaScript
-//! string. A parse error is thrown as a `ParseFailure`.
+//! string. A parse error, or a label too large to lay out, is thrown as a `ParseFailure`
+//! (the latter without a position).
 
 use pdf_renderer::PdfRenderer;
 use png_renderer::PngRenderer;
@@ -22,7 +23,7 @@ use svg_renderer::SvgRenderer;
 use wasm_bindgen::prelude::*;
 use zpl_parser::Parser;
 use zpl_parser::error::ParseError;
-use zpl_state_manager::{DEFAULT_DPMM, DPMM_VALUES, Page, StateManager};
+use zpl_state_manager::{DEFAULT_DPMM, DPMM_VALUES, LimitExceeded, Page, StateManager};
 
 /// Values per element in [`Frame::elements`].
 const ELEMENT_STRIDE: usize = 8;
@@ -105,6 +106,12 @@ impl ParseFailure {
     }
 }
 
+impl From<LimitExceeded> for ParseFailure {
+    fn from(error: LimitExceeded) -> Self {
+        Self { message: error.to_string(), start: None, end: None }
+    }
+}
+
 impl ParseFailure {
     fn new(zpl: &str, error: ParseError) -> Self {
         let span = match &error {
@@ -115,7 +122,8 @@ impl ParseFailure {
             | ParseError::InvalidBlockJustification { span, .. }
             | ParseError::InvalidLineColor { span, .. }
             | ParseError::InvalidCompressionType { span, .. }
-            | ParseError::InvalidCode128Mode { span, .. } => Some(span),
+            | ParseError::InvalidCode128Mode { span, .. }
+            | ParseError::DecodedDataTooLarge { span, .. } => Some(span),
             ParseError::InvalidOrientation | ParseError::InvalidZ64Data { .. } => None,
         };
         let offsets = Utf16Offsets::new(zpl);
@@ -202,7 +210,11 @@ pub fn render_rgba(
     let (commands, spans) = Parser::with_dpmm(zpl, dpmm)
         .parse_with_spans()
         .map_err(|e| ParseFailure::new(zpl, e))?;
-    let mut pages = state(clock, dpmm).process_pages_mapped(commands, &spans);
+    let mut state = state(clock, dpmm);
+    let mut pages = state.process_pages_mapped(commands, &spans);
+    if let Some(e) = state.limit_exceeded() {
+        return Err(e.into());
+    }
     let page_count = pages.len();
     let index = (page as usize).min(page_count - 1);
     let (page, sources) = pages.swap_remove(index);
@@ -255,7 +267,7 @@ pub fn render_pdf(zpl: &str, clock: f64, dpmm: u32) -> Result<Vec<u8>, ParseFail
     let commands = Parser::with_dpmm(zpl, dpmm)
         .parse()
         .map_err(|e| ParseFailure::new(zpl, e))?;
-    let pages = state(clock, dpmm).process_pages(commands);
+    let pages = state(clock, dpmm).try_process_pages(commands)?;
     let pages: Vec<_> = pages
         .iter()
         .map(|p| (p.setup, p.instructions.as_slice()))
@@ -270,7 +282,7 @@ pub fn render_svg(zpl: &str, clock: f64, page: u32, dpmm: u32) -> Result<String,
     let commands = Parser::with_dpmm(zpl, dpmm)
         .parse()
         .map_err(|e| ParseFailure::new(zpl, e))?;
-    let pages = state(clock, dpmm).process_pages(commands);
+    let pages = state(clock, dpmm).try_process_pages(commands)?;
     let page = &pages[(page as usize).min(pages.len() - 1)];
     Ok(SvgRenderer::for_page(&page.setup).render(&page.instructions))
 }

@@ -115,7 +115,8 @@ impl ParseFailure {
             | ParseError::InvalidBlockJustification { span, .. }
             | ParseError::InvalidLineColor { span, .. }
             | ParseError::InvalidCompressionType { span, .. }
-            | ParseError::InvalidCode128Mode { span, .. } => Some(span),
+            | ParseError::InvalidCode128Mode { span, .. }
+            | ParseError::DecodedDataTooLarge { span, .. } => Some(span),
             ParseError::InvalidOrientation | ParseError::InvalidZ64Data { .. } => None,
         };
         let offsets = Utf16Offsets::new(zpl);

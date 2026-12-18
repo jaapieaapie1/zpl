@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use ab_glyph::{point, Font, GlyphId, PxScale, ScaleFont};
+use ab_glyph::{point, Font, Glyph, GlyphId, OutlineCurve, Point, PxScale, ScaleFont};
+use ab_glyph_rasterizer::Rasterizer;
 use image::RgbImage;
 
 /// Coverage of one glyph at one fractional position.
@@ -103,6 +104,17 @@ pub(crate) fn draw_text<F: Font>(
         let id = scaled.glyph_id(c);
         let (px, py) = (w, ascent);
         w += scaled.h_advance(id);
+        if large(scale) {
+            let glyph = id.with_scale_and_position(scale, point(px.fract(), py.fract()));
+            let (gx, gy) = (x + px.trunc() as i32, y + py.trunc() as i32);
+            if draw_large(image, font, glyph, gx, gy).is_some() {
+                if let Some(last) = last {
+                    w += scaled.kern(id, last);
+                }
+                last = Some(id);
+                continue;
+            }
+        }
         let Some(coverage) = coverage(font, face, scale, id, px.fract(), py.fract()) else { continue };
         if let Some(last) = last {
             w += scaled.kern(id, last);
@@ -110,6 +122,181 @@ pub(crate) fn draw_text<F: Font>(
         last = Some(id);
         blend(image, x + px.trunc() as i32 + coverage.left, y + py.trunc() as i32 + coverage.top, &coverage);
     }
+}
+
+/// Whether a glyph at `scale` may be too large to rasterize whole (see [`draw_clipped`]): a
+/// constant-time test on the scale, so ordinary text never looks at its bounds.
+#[inline]
+pub(crate) fn large(scale: PxScale) -> bool {
+    scale.x.max(scale.y) > LARGE_SCALE
+}
+
+/// Glyphs scaled past this many pixels may be rasterized clipped ([`draw_clipped`]).
+const LARGE_SCALE: f32 = 1024.0;
+
+/// Largest glyph (in pixels of its bounding box) rasterized whole when it lies on the image.
+const MAX_WHOLE_PIXELS: f32 = (1 << 22) as f32;
+
+/// Rows of a glyph rasterized at a time by [`draw_clipped`].
+const BAND_ROWS: i64 = 256;
+
+/// For a large glyph (font heights go up to 32000 dots), [`draw_text`]'s per-glyph work
+/// clipped to the image: `None` when the glyph is drawn whole as usual.
+fn draw_large<F: Font>(image: &mut RgbImage, font: &F, glyph: Glyph, x: i32, y: i32) -> Option<()> {
+    let outline = font.outline(glyph.id)?;
+    let factor = font.as_scaled(glyph.scale).scale_factor();
+    let size = image.dimensions();
+    if !needs_clipping(&outline, factor, glyph.position, (x as i64, y as i64), size) {
+        return None;
+    }
+    let buf: &mut [u8] = image;
+    draw_clipped(&outline, factor, glyph.position, (x as i64, y as i64), size, |px, py, v| {
+        // As `blend`: imageproc's weighted sum with black.
+        let keep = 1.0 - v.clamp(0.0, 1.0);
+        let i = (py as usize * size.0 as usize + px as usize) * 3;
+        for c in &mut buf[i..i + 3] {
+            *c = (*c as f32 * keep) as u8;
+        }
+    });
+    Some(())
+}
+
+/// Whether a glyph (as for [`draw_clipped`]) sticks out of the image or is too large to
+/// rasterize whole; one on the image and of a sane size is drawn whole, as it always was.
+pub(crate) fn needs_clipping(
+    outline: &ab_glyph::Outline,
+    factor: ab_glyph::PxScaleFactor,
+    position: Point,
+    (ox, oy): (i64, i64),
+    (width, height): (u32, u32),
+) -> bool {
+    let bounds = outline.px_bounds(factor, position);
+    let (left, top) = (ox + bounds.min.x as i64, oy + bounds.min.y as i64);
+    let inside = left >= 0
+        && top >= 0
+        && left + bounds.width() as i64 <= width as i64
+        && top + bounds.height() as i64 <= height as i64;
+    !inside || bounds.width() * bounds.height() > MAX_WHOLE_PIXELS
+}
+
+/// Calls `ink(x, y, coverage)` for the pixels of a `width` x `height` image covered by the
+/// glyph `outline` scaled by `factor` at `position`, the image's pixel (x, y) being the glyph's
+/// (x - ox, y - oy). Coverage is as `OutlinedGlyph::draw` gives it, but only the part of the
+/// glyph on the image is rasterized, [`BAND_ROWS`] rows at a time: a glyph many times the
+/// size of the page costs the memory of one band of the page. Outside the image the outline
+/// is clamped to its left and right edges, which keeps each row's winding.
+pub(crate) fn draw_clipped(
+    outline: &ab_glyph::Outline,
+    factor: ab_glyph::PxScaleFactor,
+    position: Point,
+    (ox, oy): (i64, i64),
+    (width, height): (u32, u32),
+    mut ink: impl FnMut(u32, u32, f32),
+) {
+    let bounds = outline.px_bounds(factor, position);
+    let (left, top) = (ox + bounds.min.x as i64, oy + bounds.min.y as i64);
+    let (x0, x1) = ((-left).max(0), (width as i64 - left).min(bounds.width() as i64));
+    let (y0, y1) = ((-top).max(0), (height as i64 - top).min(bounds.height() as i64));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let w = (x1 - x0) as usize;
+    let (h_factor, v_factor) = (factor.horizontal, -factor.vertical);
+    let mut rasterizer = Rasterizer::new(0, 0);
+    let mut band = y0;
+    while band < y1 {
+        let rows = (y1 - band).min(BAND_ROWS);
+        rasterizer.reset(w, rows as usize);
+        // Glyph units to band pixels.
+        let offset = position - bounds.min - point(x0 as f32, band as f32);
+        let at = |p: &Point| point(p.x * h_factor + offset.x, p.y * v_factor + offset.y);
+        let mut line = |p0: Point, p1: Point| clipped_line(&mut rasterizer, p0, p1, w as f32, rows as f32);
+        for curve in &outline.curves {
+            match curve {
+                OutlineCurve::Line(p0, p1) => line(at(p0), at(p1)),
+                OutlineCurve::Quad(p0, p1, p2) => quad(&mut line, at(p0), at(p1), at(p2)),
+                OutlineCurve::Cubic(p0, p1, p2, p3) => cubic(&mut line, at(p0), at(p1), at(p2), at(p3), 0),
+            }
+        }
+        let (px, py) = (left + x0, top + band);
+        rasterizer.for_each_pixel_2d(|x, y, v| {
+            if v > 0.0 {
+                ink((px + x as i64) as u32, (py + y as i64) as u32, v);
+            }
+        });
+        band += rows;
+    }
+}
+
+/// `p0`-`p1` onto a `width` x `rows` rasterizer, the parts left and right of it moved onto
+/// its edges (the rasterizer skips rows above and below by itself).
+fn clipped_line(r: &mut Rasterizer, p0: Point, p1: Point, width: f32, rows: f32) {
+    if (p0.y < 0.0 && p1.y < 0.0) || (p0.y >= rows && p1.y >= rows) || (p0.y - p1.y).abs() <= f32::EPSILON {
+        return;
+    }
+    if (0.0..=width).contains(&p0.x) && (0.0..=width).contains(&p1.x) {
+        return r.draw_line(p0, p1);
+    }
+    // Split where the line crosses x = 0 and x = width.
+    let mut cuts = [0.0f32, 1.0, 1.0, 1.0];
+    let mut n = 1;
+    for edge in [0.0, width] {
+        let t = (edge - p0.x) / (p1.x - p0.x);
+        if t > 0.0 && t < 1.0 {
+            cuts[n] = t;
+            n += 1;
+        }
+    }
+    cuts[n] = 1.0;
+    cuts[1..n].sort_by(f32::total_cmp);
+    let at = |t: f32| {
+        let p = point(p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t);
+        point(p.x.clamp(0.0, width), p.y)
+    };
+    for pair in cuts[..=n].windows(2) {
+        r.draw_line(at(pair[0]), at(pair[1]));
+    }
+}
+
+/// `Rasterizer::draw_quad`'s flattening into lines.
+fn quad(line: &mut impl FnMut(Point, Point), p0: Point, p1: Point, p2: Point) {
+    let devx = p0.x - 2.0 * p1.x + p2.x;
+    let devy = p0.y - 2.0 * p1.y + p2.y;
+    let devsq = devx * devx + devy * devy;
+    if devsq < 0.333 {
+        return line(p0, p2);
+    }
+    let n = 1 + (3.0 * devsq).sqrt().sqrt().floor() as usize;
+    let (mut p, step) = (p0, (n as f32).recip());
+    let mut t = 0.0;
+    for _ in 0..n - 1 {
+        t += step;
+        let pn = lerp(t, lerp(t, p0, p1), lerp(t, p1, p2));
+        line(p, pn);
+        p = pn;
+    }
+    line(p, p2);
+}
+
+/// `Rasterizer::draw_cubic`'s flattening into lines.
+fn cubic(line: &mut impl FnMut(Point, Point), p0: Point, p1: Point, p2: Point, p3: Point, depth: u8) {
+    const FLATNESS_SQUARED: f32 = 0.35 * 0.35;
+    let dist = |a: Point, b: Point| ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).sqrt();
+    let long = dist(p0, p1) + dist(p1, p2) + dist(p2, p3);
+    let short = dist(p0, p3);
+    if depth < 16 && long * long - short * short > FLATNESS_SQUARED {
+        let (p01, p12, p23) = (lerp(0.5, p0, p1), lerp(0.5, p1, p2), lerp(0.5, p2, p3));
+        let (pa, pb) = (lerp(0.5, p01, p12), lerp(0.5, p12, p23));
+        let mid = lerp(0.5, pa, pb);
+        cubic(line, p0, p01, pa, mid, depth + 1);
+        cubic(line, mid, pb, p23, p3, depth + 1);
+    } else {
+        line(p0, p3);
+    }
+}
+
+fn lerp(t: f32, a: Point, b: Point) -> Point {
+    point(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y))
 }
 
 fn coverage<F: Font>(

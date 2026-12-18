@@ -2473,6 +2473,7 @@ name = "png-renderer"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "ab_glyph_rasterizer",
  "crc32fast",
  "fdeflate",
  "image",

@@ -118,7 +118,11 @@ jobs:
   # group and cancels the older pending one, so a shared group would let a push to main
   # cancel a waiting prod deploy. Both groups push to cluster-ops with the fetch/reset/retry
   # loop below, so running side by side is safe. Runs are not ordered, so a canary deploy
-  # skips itself when its commit is no longer the head of main (the newer run deploys).
+  # skips itself when its commit is no longer the head of main, and a prod deploy skips itself
+  # when its tag is not the highest v* tag (the newer tag's run deploys); otherwise an older
+  # build finishing last would roll the environment back. If a lookup fails, the deploy goes
+  # ahead rather than leave the environment behind. To roll prod back on purpose, push a new
+  # higher tag on the older commit.
   deploy:
     runs-on: ubuntu-latest
     needs: merge
@@ -159,6 +163,19 @@ jobs:
               fi
             fi
             if [ "$REF_TYPE" = tag ]; then
+              # Skip unless this is the highest v* tag. "-" becomes "~" so sort -V puts a
+              # prerelease (v1.2.0-rc.1) before its release (v1.2.0). REF_NAME is in the list,
+              # so a failed lookup lets this deploy (as for the canary) and never skips it wrongly.
+              # Tags that are not versions (v* but no digit after the v) are not ordered.
+              highest=$REF_NAME
+              if [[ $REF_NAME =~ ^v[0-9] ]]; then
+                highest=$( { gh api --paginate "repos/$REPO/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")' || true
+                             echo "$REF_NAME"; } | grep -E '^v[0-9]' | sed 's/-/~/' | sort -V | tail -n1 | sed 's/~/-/' || true)
+              fi
+              if [ -n "$highest" ] && [ "$highest" != "$REF_NAME" ]; then
+                echo "$highest is newer than $REF_NAME; leaving prod to that run"
+                exit 0
+              fi
               grep -rlF "image: $IMAGE:" $app/zpl-app | xargs sed -i -E "s|(image: $IMAGE):[^[:space:]]+|\1:$SHA|"
               yq -i '.images = ((.images // []) | map(select(.name != strenv(IMAGE) or .newTag != strenv(SHA))))' $canary
               msg="caretly-eu: prod runs ${IMAGE##*/} ${SHA::7} ($REF_NAME: $subject)"

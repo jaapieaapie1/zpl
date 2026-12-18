@@ -13,7 +13,9 @@ All notable changes to this package are documented here. The format follows
 - The API key is stripped of surrounding whitespace (such as a trailing newline).
 - A request the HTTP client refuses to send because of an invalid header no longer copies the
   `httpx` error text, which quoted the `Authorization` header and so the API key, into the
-  `APIConnectionError` message or its `__cause__`.
+  `APIConnectionError` message, its `__cause__` or its `__context__`.
+- An API key with a control or non-ASCII character (such as a zero-width space pasted from a
+  document) is rejected in the constructor with a `ValueError` that does not quote it.
 
 ## [0.1.0] - 2026-10-27
 

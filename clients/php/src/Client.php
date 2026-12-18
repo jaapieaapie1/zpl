@@ -81,10 +81,15 @@ final class Client
         // whitespace (a trailing newline from a file or secret store) is dropped, as the other
         // clients do.
         $apiKey = $apiKey === null ? null : trim($apiKey);
-        if ($apiKey !== null && $apiKey !== '' && preg_match('/^[\x20\x09\x21-\x7E\x80-\xFF]*$/D', $apiKey) !== 1) {
+        if ($apiKey !== null && $apiKey !== '' && preg_match('/^[\x20-\x7E]*$/D', $apiKey) !== 1) {
             // Checked here, once, so an HTTP library never rejects the header later with an
-            // exception message that quotes it (and with it the key).
-            throw new InvalidArgumentException('apiKey contains characters that are not allowed in an HTTP header');
+            // exception message that quotes it (and with it the key). Non-ASCII bytes (a
+            // zero-width space or curly quote pasted from a document) are rejected too: a header
+            // may carry them, but the key would then never match. The message omits the key.
+            throw new InvalidArgumentException(
+                'apiKey contains a character that is not printable ASCII; check for a stray newline'
+                . ' or an invisible character copied with the key',
+            );
         }
         $this->apiKey = $apiKey === '' ? null : $apiKey;
         $this->baseUrl = rtrim($baseUrl, '/');
@@ -242,13 +247,31 @@ final class Client
         } catch (NetworkExceptionInterface $e) {
             $message = $this->redact($e->getMessage());
             if (preg_match('/time[d ]?\s*out|cURL error 28/i', $message) === 1) {
-                throw new TimeoutException($message, 0, $e);
+                throw new TimeoutException($message, 0, $this->safePrevious($e));
             }
-            throw new TransportException($message, 0, $e);
+            throw new TransportException($message, 0, $this->safePrevious($e));
         } catch (ClientExceptionInterface $e) {
             // Not a network failure (e.g. a request the HTTP client refuses): retrying will not help.
-            throw new CaretlyException($this->redact($e->getMessage()), 0, $e);
+            throw new CaretlyException($this->redact($e->getMessage()), 0, $this->safePrevious($e));
         }
+    }
+
+    /**
+     * The exception to chain as `$previous`: none when any message in its chain quotes the API key,
+     * since loggers print the whole chain and redacting our own message would not cover it.
+     */
+    private function safePrevious(\Throwable $e): ?\Throwable
+    {
+        if ($this->apiKey === null) {
+            return $e;
+        }
+        for ($t = $e; $t !== null; $t = $t->getPrevious()) {
+            if (str_contains($t->getMessage(), $this->apiKey)) {
+                return null;
+            }
+        }
+
+        return $e;
     }
 
     /** Never copy the API key into an exception message, whatever an HTTP library puts in its own. */

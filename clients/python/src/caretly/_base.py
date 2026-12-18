@@ -93,6 +93,8 @@ class BaseClient:
         # environment. Surrounding whitespace (a trailing newline from a file or secret store) is
         # dropped, as the Rust, Java and C# clients do.
         self.api_key = (api_key or "").strip() or None
+        if self.api_key is not None:
+            _check_api_key(self.api_key)
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
@@ -197,6 +199,18 @@ def _query(*, format: str, page: Optional[int], dpmm: Optional[int], timings: bo
     if timings:
         params["timings"] = "1"
     return params
+
+
+def _check_api_key(key: str) -> None:
+    # A key with a control or non-ASCII character (a zero-width space or a curly quote pasted
+    # from a document) cannot go in a header. Reject it here, before httpx does: its error would
+    # quote the header, key included. This message names only the offending character.
+    for c in key:
+        if not " " <= c <= "~":
+            raise ValueError(
+                f"api_key contains a character that is not printable ASCII (U+{ord(c):04X}); "
+                "check for a stray space, newline or invisible character copied with the key"
+            )
 
 
 def _check_idempotency_key(key: str) -> None:
@@ -317,6 +331,19 @@ def error_from_transport(exc: httpx.TransportError) -> APIConnectionError:
 def transport_cause(exc: httpx.TransportError) -> Optional[BaseException]:
     """The exception to chain from: ``None`` when its text may quote a header (and the API key)."""
     return None if isinstance(exc, httpx.LocalProtocolError) else exc
+
+
+def chained_transport_error(exc: httpx.TransportError) -> APIConnectionError:
+    """The error to raise for ``exc``, with ``__cause__`` set to :func:`transport_cause`.
+
+    Callers must raise it *after* leaving the ``except`` block: raised inside it, Python sets
+    ``__context__`` to ``exc`` whatever ``from`` says, and a ``LocalProtocolError`` there quotes
+    the Authorization header with the API key.
+    """
+    error = error_from_transport(exc)
+    error.__cause__ = transport_cause(exc)
+    error.__suppress_context__ = True
+    return error
 
 
 def is_retryable_transport_error(exc: httpx.TransportError) -> bool:

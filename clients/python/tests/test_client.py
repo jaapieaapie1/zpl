@@ -6,6 +6,7 @@ import uuid
 from email.parser import BytesParser
 from email.policy import HTTP
 from pathlib import Path
+from typing import Optional
 
 import httpx
 import pytest
@@ -115,16 +116,52 @@ def test_whitespace_only_api_key_sends_no_authorization(harness: Harness) -> Non
 def test_invalid_header_error_does_not_leak_api_key(harness: Harness, method: str) -> None:
     def refuse(request: httpx.Request) -> httpx.Response:
         # What httpx raises (from h11) for a header value with a newline in it.
-        raise httpx.LocalProtocolError("Illegal header value b'Bearer zpl_live_se\\ncret'")
+        raise httpx.LocalProtocolError("Illegal header value b'Bearer zpl_live_secret'")
 
-    client = harness.client(refuse, api_key="zpl_live_se\ncret")
+    client = harness.client(refuse, api_key="zpl_live_secret")
     args = (LABEL,) if method == "render" else ()
     with pytest.raises(caretly.APIConnectionError) as info:
         harness.call(client, method, *args)
-    assert "zpl_live_se" not in str(info.value)
+    # Nothing reachable from the raised error may quote the key: not its message, and not a
+    # chained exception (raising "from None" inside the except block still sets __context__).
+    seen: list[BaseException] = []
+    pending: list[Optional[BaseException]] = [info.value]
+    while pending:
+        e = pending.pop()
+        if e is None or any(e is x for x in seen):
+            continue
+        seen.append(e)
+        assert "zpl_live_secret" not in str(e)
+        assert not isinstance(e, httpx.LocalProtocolError)
+        pending += [e.__cause__, e.__context__]
     assert info.value.__cause__ is None
-    assert info.value.__suppress_context__
+    assert info.value.__context__ is None
     assert len(harness.requests) == 1  # a refused request is not retried
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "zpl_live_se\u200bcret",  # zero-width space pasted from a document
+        "zpl_live_se\ncret",
+        "zpl_live_s\u00e9cret",
+        "zpl_live_se\x00cret",
+    ],
+)
+@pytest.mark.parametrize("cls", [caretly.Client, caretly.AsyncClient])
+def test_api_key_with_invalid_character_rejected_without_echoing_it(cls: type, key: str) -> None:
+    with pytest.raises(ValueError, match="api_key") as info:
+        cls(api_key=key)
+    assert "zpl_live" not in str(info.value)
+    assert "cret" not in str(info.value)
+    assert "U+" in str(info.value)
+
+
+def test_api_key_with_invalid_character_from_environment_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CARETLY_API_KEY", "zpl_live_\u200bsecret")
+    with pytest.raises(ValueError, match="api_key") as info:
+        caretly.Client()
+    assert "secret" not in str(info.value)
 
 
 def test_gzip_option(harness: Harness) -> None:

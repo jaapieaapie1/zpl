@@ -13,6 +13,13 @@
 //!
 //! The memory budget ([`RENDER_PERMITS`], one per started MiB of input) is taken in the
 //! same wait, so a large batch waiting for memory counts against the same limits.
+//!
+//! Bodies are read into memory (and inflated, when compressed) before that, so they have
+//! a budget of their own, [`BODY_BUDGET_BYTES`], taken as the bytes arrive
+//! ([`Admission::reserve_body`]) and held until the render is done: however many requests
+//! upload at once, their bodies together stay within it. A request that finds it used up
+//! waits (its socket is not read meanwhile) for at most `ZPL_RENDER_MAX_WAIT_MS`, then
+//! gets 503 like any other shed request.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -31,6 +38,12 @@ pub const QUEUE_PER_SLOT: usize = 4;
 /// (1 permit each) still run side by side.
 pub const RENDER_PERMITS: usize = crate::MAX_BODY_BYTES >> 20;
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// Memory for request bodies being read, waiting or rendering: two maximum-size bodies
+/// (non-UTF-8 text counts twice once it becomes a string, see [`crate::zpl_text`]).
+pub const BODY_BUDGET_BYTES: usize = 2 * crate::MAX_BODY_BYTES + (crate::MAX_BODY_BYTES >> 1);
+/// The unit [`BODY_BUDGET_BYTES`] is taken in; a small label takes one.
+pub const BODY_UNIT_BYTES: usize = 64 * 1024;
+const BODY_UNITS: usize = BODY_BUDGET_BYTES / BODY_UNIT_BYTES;
 
 pub struct Admission {
     concurrency: usize,
@@ -38,6 +51,8 @@ pub struct Admission {
     max_wait: Duration,
     slots: Arc<Semaphore>,
     budget: Arc<Semaphore>,
+    /// [`BODY_BUDGET_BYTES`], in [`BODY_UNIT_BYTES`].
+    bodies: Arc<Semaphore>,
     /// Requests waiting for a slot or for memory.
     waiting: AtomicUsize,
     /// Shed because the queue was full, and because the wait ran out.
@@ -68,6 +83,7 @@ impl Admission {
             max_wait,
             slots: Arc::new(Semaphore::new(concurrency)),
             budget: Arc::new(Semaphore::new(RENDER_PERMITS)),
+            bodies: Arc::new(Semaphore::new(BODY_UNITS)),
             waiting: AtomicUsize::new(0),
             shed: LogEvery::new(LOG_INTERVAL),
         }
@@ -140,6 +156,33 @@ impl Admission {
         }
     }
 
+    /// Grows `reservation` to cover a body of `bytes` (capped at the whole budget, so one
+    /// maximum-size body always fits once the others are done). Free budget is taken at
+    /// once; otherwise this waits, at most the maximum wait. Most calls only compare.
+    pub async fn reserve_body(&self, reservation: &mut BodyReservation, bytes: usize) -> Result<(), Shed> {
+        let needed = bytes.div_ceil(BODY_UNIT_BYTES).clamp(1, BODY_UNITS) as u32;
+        if needed <= reservation.units {
+            return Ok(());
+        }
+        let more = needed - reservation.units;
+        let permit = match self.bodies.clone().try_acquire_many_owned(more) {
+            Ok(permit) => permit,
+            Err(_) => match tokio::time::timeout(self.max_wait, self.bodies.clone().acquire_many_owned(more)).await {
+                Ok(permit) => permit.expect("never closed"),
+                Err(_) => {
+                    self.note(Shed::WaitedTooLong);
+                    return Err(Shed::WaitedTooLong);
+                }
+            },
+        };
+        match &mut reservation.permit {
+            Some(held) => held.merge(permit),
+            None => reservation.permit = Some(permit),
+        }
+        reservation.units = needed;
+        Ok(())
+    }
+
     /// Counts a shed request; logs the totals at most every [`LOG_INTERVAL`].
     fn note(&self, shed: Shed) {
         self.shed.add(&[(shed as usize, 1)], |[full, late]| {
@@ -152,6 +195,20 @@ impl Admission {
                 self.concurrency,
             );
         });
+    }
+}
+
+/// A request body's share of [`BODY_BUDGET_BYTES`]; dropping it gives the share back.
+#[derive(Default)]
+pub struct BodyReservation {
+    permit: Option<OwnedSemaphorePermit>,
+    units: u32,
+}
+
+impl BodyReservation {
+    /// The bytes reserved, in whole [`BODY_UNIT_BYTES`].
+    pub fn bytes(&self) -> usize {
+        self.units as usize * BODY_UNIT_BYTES
     }
 }
 
@@ -259,6 +316,31 @@ mod tests {
         tokio::task::yield_now().await;
         drop(ticket);
         assert_eq!(next.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn body_budget_is_shared() {
+        let admission = Admission::new(4, 4, Duration::from_millis(50));
+        let mut small = BodyReservation::default();
+        admission.reserve_body(&mut small, 10).await.unwrap();
+        assert_eq!(small.units, 1);
+        admission.reserve_body(&mut small, BODY_UNIT_BYTES).await.unwrap();
+        assert_eq!(small.units, 1, "already covered");
+        // Bodies that would together pass the budget: the last one waits, then is shed.
+        let mut big = BodyReservation::default();
+        admission.reserve_body(&mut big, 2 * crate::MAX_BODY_BYTES).await.unwrap();
+        let mut other = BodyReservation::default();
+        admission.reserve_body(&mut other, BODY_BUDGET_BYTES - 2 * crate::MAX_BODY_BYTES - BODY_UNIT_BYTES).await.unwrap();
+        let mut late = BodyReservation::default();
+        assert_eq!(admission.reserve_body(&mut late, 1).await, Err(Shed::WaitedTooLong));
+        // Finished bodies give their share back.
+        drop(big);
+        admission.reserve_body(&mut late, crate::MAX_BODY_BYTES).await.unwrap();
+        // More than the whole budget is capped at it.
+        drop((late, other, small));
+        let mut huge = BodyReservation::default();
+        admission.reserve_body(&mut huge, usize::MAX).await.unwrap();
+        assert_eq!(huge.units as usize, BODY_UNITS);
     }
 
     #[tokio::test]

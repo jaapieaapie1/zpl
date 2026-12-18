@@ -4,7 +4,9 @@
 //!
 //! - Recording a request only updates a map: a response never waits for RabbitMQ, and
 //!   usage is never dropped because a queue is full. The map holds one entry per key and
-//!   format in use (plus each `Idempotency-Key` request until it is published).
+//!   format in use (plus each `Idempotency-Key` request until it is published, at most
+//!   [`MAX_IDEMPOTENT_HELD`] of them: past that, e.g. during a long RabbitMQ outage, further
+//!   ones are counted like requests without a key, so memory stays bounded).
 //! - Messages go out with publisher confirms; what the broker did not confirm is sent
 //!   again (same `id`, which consumers store once) after reconnecting. While a cut window
 //!   is unconfirmed, e.g. RabbitMQ is away or blocked, no new window is cut: requests keep
@@ -30,6 +32,11 @@ pub const DEFAULT_WINDOW: Duration = Duration::from_secs(1);
 pub const PUBLISH_BATCH: usize = 1_000;
 /// Most `Idempotency-Key` requests listed in one message; more go in further messages.
 pub const MAX_IDEMPOTENT_PER_MESSAGE: usize = 1_000;
+/// Most `Idempotency-Key` requests held in memory across all groups. Each takes a few
+/// hundred bytes (its key is up to 255 characters), so this bounds them to tens of MB while
+/// RabbitMQ is away. Past it, new ones are added to the plain counts: still billed, but a
+/// retry of one of them is no longer recognised.
+pub const MAX_IDEMPOTENT_HELD: usize = 100_000;
 /// Most labels or requests in one message, so each fits a signed 32-bit column.
 pub const MAX_COUNT_PER_MESSAGE: u64 = i32::MAX as u64;
 /// A batch whose confirms take longer than this (e.g. RabbitMQ blocked publishing) is sent
@@ -77,7 +84,14 @@ pub struct Request {
 /// Usage not yet handed to the publisher.
 #[derive(Default)]
 pub struct Usage {
-    groups: Mutex<HashMap<GroupKey, Group>>,
+    groups: Mutex<Groups>,
+}
+
+#[derive(Default)]
+struct Groups {
+    by_key: HashMap<GroupKey, Group>,
+    /// `Idempotency-Key` requests held across all groups, up to [`MAX_IDEMPOTENT_HELD`].
+    idempotent: usize,
 }
 
 impl Usage {
@@ -93,8 +107,9 @@ impl Usage {
             format: request.format,
             day: request.at_ms.div_euclid(MS_PER_DAY),
         };
-        let mut groups = self.groups.lock().expect("usage lock");
-        let group = groups.entry(key).or_insert_with(|| Group {
+        let mut guard = self.groups.lock().expect("usage lock");
+        let Groups { by_key, idempotent } = &mut *guard;
+        let group = by_key.entry(key).or_insert_with(|| Group {
             labels: 0,
             requests: 0,
             first_ms: request.at_ms,
@@ -104,10 +119,15 @@ impl Usage {
         group.first_ms = group.first_ms.min(request.at_ms);
         group.last_ms = group.last_ms.max(request.at_ms);
         match request.idempotent {
-            Some((request_id, idempotency_key)) => {
-                group.idempotent.entry(request_id).or_insert((request.labels, idempotency_key, request.at_ms));
+            Some((request_id, idempotency_key)) if *idempotent < MAX_IDEMPOTENT_HELD => {
+                if let std::collections::hash_map::Entry::Vacant(entry) = group.idempotent.entry(request_id) {
+                    entry.insert((request.labels, idempotency_key, request.at_ms));
+                    *idempotent += 1;
+                }
             }
-            None => {
+            // A retry of one already held is still counted once.
+            Some((request_id, _)) if group.idempotent.contains_key(&request_id) => {}
+            _ => {
                 group.labels += u64::from(request.labels);
                 group.requests += 1;
             }
@@ -115,12 +135,12 @@ impl Usage {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.groups.lock().expect("usage lock").is_empty()
+        self.groups.lock().expect("usage lock").by_key.is_empty()
     }
 
     /// Takes everything added so far, as messages with fresh ids.
     pub fn cut(&self) -> Vec<UsageAggregate> {
-        let groups = std::mem::take(&mut *self.groups.lock().expect("usage lock"));
+        let groups = std::mem::take(&mut *self.groups.lock().expect("usage lock")).by_key;
         let mut messages = Vec::with_capacity(groups.len());
         for (key, group) in groups {
             let (at, until) = (rfc3339(group.first_ms), rfc3339(group.last_ms));
@@ -464,6 +484,32 @@ mod tests {
         assert!(messages.iter().all(|m| m.idempotent.len() <= MAX_IDEMPOTENT_PER_MESSAGE));
         let expected = 2 * u64::from(u32::MAX) + MAX_IDEMPOTENT_PER_MESSAGE as u64 * 2 + 3;
         assert_eq!(total(&messages), (expected, 2 + MAX_IDEMPOTENT_PER_MESSAGE as u64 * 2 + 3));
+    }
+
+    #[test]
+    fn idempotent_requests_held_are_bounded() {
+        // During an outage nothing is cut, and SDKs send a fresh key with every request:
+        // past the cap they are counted in the totals instead of held one by one.
+        let usage = Usage::new();
+        let extra = 5u32;
+        for i in 0..MAX_IDEMPOTENT_HELD as u128 + u128::from(extra) {
+            let mut r = request(1 + i % 3, "png", 2, 10);
+            r.idempotent = Some((Uuid::from_u128(i), "k".into()));
+            usage.add(r);
+        }
+        // A retry of a held one still counts once, even past the cap.
+        let mut retry = request(1, "png", 2, 11);
+        retry.idempotent = Some((Uuid::from_u128(0), "k".into()));
+        usage.add(retry);
+        assert_eq!(usage.groups.lock().unwrap().idempotent, MAX_IDEMPOTENT_HELD);
+        let messages = usage.cut();
+        let held: usize = messages.iter().map(|m| m.idempotent.len()).sum();
+        assert_eq!(held, MAX_IDEMPOTENT_HELD);
+        let plain: (u64, u64) =
+            messages.iter().fold((0, 0), |(l, r), m| (l + u64::from(m.labels), r + u64::from(m.requests)));
+        assert_eq!(plain, (2 * u64::from(extra), u64::from(extra)));
+        // A cut frees the room.
+        assert_eq!(usage.groups.lock().unwrap().idempotent, 0);
     }
 
     #[test]

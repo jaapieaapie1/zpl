@@ -219,6 +219,7 @@ impl DrawInstruction {
     /// Approximate memory this instruction holds for the layout budget: the instruction
     /// itself and its field data. Graphic data is shared (`Arc`) and charged where it is
     /// created instead.
+    #[inline]
     fn cost(&self) -> usize {
         const SIZE: usize = std::mem::size_of::<DrawInstruction>();
         match self {
@@ -894,14 +895,18 @@ impl StateManager {
     }
 
     fn emit(&mut self, out: &mut Vec<DrawInstruction>, instruction: DrawInstruction) {
-        let instruction = if self.field.reverse || self.label_reverse {
-            DrawInstruction::Reverse(Box::new(instruction))
+        const SIZE: usize = std::mem::size_of::<DrawInstruction>();
+        let reverse = self.field.reverse || self.label_reverse;
+        let cost = instruction.cost() + if reverse { SIZE } else { 0 };
+        // The budget check of `charge`, inlined: emit runs for every drawn element.
+        if self.limit_exceeded.is_some() || self.output_bytes().saturating_add(cost) > self.max_output_bytes {
+            self.charge(cost);
+            return;
+        }
+        self.out_cost += cost;
+        if reverse {
+            out.push(DrawInstruction::Reverse(Box::new(instruction)));
         } else {
-            instruction
-        };
-        let cost = instruction.cost();
-        if self.charge(cost) {
-            self.out_cost += cost;
             out.push(instruction);
         }
     }

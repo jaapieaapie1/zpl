@@ -1096,6 +1096,29 @@ fn graphics_share_one_decode_budget() {
 }
 
 #[test]
+fn decode_budget_carries_across_inputs() {
+    // Several documents parsed one after the other share one budget: each starts with what
+    // the ones before it decoded.
+    let doc = format!("^XA^GFA,131072000,131072000,4000,{}^FS^XZ", ",".repeat(100));
+    let mut parser = Parser::new(&doc).max_decoded_bytes(1_000_000);
+    while parser.parse_next().unwrap().is_some() {}
+    let used = parser.decoded_bytes();
+    assert_eq!(used, 400_000);
+    let mut parser = Parser::new(&doc).max_decoded_bytes(1_000_000).decoded_bytes_used(used);
+    while parser.parse_next().unwrap().is_some() {}
+    let used = parser.decoded_bytes();
+    assert_eq!(used, 800_000);
+    let third = Parser::new(&doc).max_decoded_bytes(1_000_000).decoded_bytes_used(used).parse();
+    assert_eq!(too_large(third), 1_000_000);
+    // Already past the budget (or at it): any decoded data is refused, plain text is not.
+    let over = Parser::new(&doc).decoded_bytes_used(usize::MAX).parse();
+    assert_eq!(too_large(over), zpl_parser::DEFAULT_MAX_DECODED_BYTES);
+    assert!(Parser::new("^XA^FDhi^FS^XZ").decoded_bytes_used(usize::MAX).parse().is_ok());
+    // By default nothing is used yet.
+    assert_eq!(Parser::new(&doc).decoded_bytes(), 0);
+}
+
+#[test]
 fn z64_graphics_and_fonts_share_the_decode_budget() {
     let bomb = z64(&vec![0u8; 300_000]);
     for zpl in [

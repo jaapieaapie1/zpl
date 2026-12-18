@@ -91,17 +91,30 @@ impl<'a> Parser<'a> {
         self
     }
 
+    /// Starts the decode budget with `bytes` already used, for one budget shared by several
+    /// inputs: pass what the inputs before this one decoded to ([`Parser::decoded_bytes`]).
+    pub fn decoded_bytes_used(self, bytes: usize) -> Self {
+        self.decoded.set(bytes);
+        self
+    }
+
+    /// Bytes of graphic and font data decoded so far, counting
+    /// [`Parser::decoded_bytes_used`].
+    pub fn decoded_bytes(&self) -> usize {
+        self.decoded.get()
+    }
+
     /// `limit` (the most one graphic or font may decode to) cut to what the decode budget
     /// has left, plus one byte so that going over it shows (see [`Parser::charge`]).
     #[inline]
     fn budget_limit(&self, limit: usize) -> usize {
-        limit.min((self.max_decoded - self.decoded.get()).saturating_add(1))
+        limit.min(self.max_decoded.saturating_sub(self.decoded.get()).saturating_add(1))
     }
 
     /// Counts `data` against the decode budget: an error once the input has decoded to more.
     #[inline]
     fn charge(&self, data: Vec<u8>, span: Span) -> Result<Vec<u8>, ParseError> {
-        let total = self.decoded.get() + data.len();
+        let total = self.decoded.get().saturating_add(data.len());
         if total > self.max_decoded {
             return Err(ParseError::DecodedDataTooLarge { limit: self.max_decoded, span });
         }

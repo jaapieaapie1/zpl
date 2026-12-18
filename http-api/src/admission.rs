@@ -20,8 +20,18 @@
 //! upload at once, their bodies together stay within it. A request that finds it used up
 //! waits (its socket is not read meanwhile) for at most `ZPL_RENDER_MAX_WAIT_MS`, then
 //! gets 503 like any other shed request.
+//!
+//! One caller (an API key, or without keys a client address: an IPv4 address or an IPv6
+//! /64) may hold at most [`CALLER_BODY_SHARE`] of that budget across its requests, so a
+//! few slow or stalled uploads from one client cannot starve everyone else. A request
+//! that would take a caller past its share is answered 429 at once; a caller's only
+//! request is never held to it, so a maximum-size body always goes through. Callers are
+//! counted in a fixed table of atomic counters ([`CALLER_SLOTS`], each caller in two,
+//! keyed with a per-process random hash): no map, lock or allocation per request.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::hash::BuildHasher;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,7 +53,15 @@ const LOG_INTERVAL: Duration = Duration::from_secs(10);
 pub const BODY_BUDGET_BYTES: usize = 2 * crate::MAX_BODY_BYTES + (crate::MAX_BODY_BYTES >> 1);
 /// The unit [`BODY_BUDGET_BYTES`] is taken in; a small label takes one.
 pub const BODY_UNIT_BYTES: usize = 64 * 1024;
+#[cfg(test)]
 const BODY_UNITS: usize = BODY_BUDGET_BYTES / BODY_UNIT_BYTES;
+/// The share of the body budget one caller may hold across its requests, as a fraction:
+/// 2/5, one maximum-size body with the default budget. Two stalled callers still leave
+/// room for everyone else's labels.
+pub const CALLER_BODY_SHARE: (usize, usize) = (2, 5);
+/// Counters callers are hashed into (a power of two). Each caller takes two and counts as
+/// the smaller, so a caller is only held back by another one sharing both of its slots.
+pub const CALLER_SLOTS: usize = 4096;
 
 pub struct Admission {
     concurrency: usize,
@@ -53,10 +71,16 @@ pub struct Admission {
     budget: Arc<Semaphore>,
     /// [`BODY_BUDGET_BYTES`], in [`BODY_UNIT_BYTES`].
     bodies: Arc<Semaphore>,
+    /// The size of `bodies`, and the most of it one caller may hold.
+    body_units: u32,
+    caller_units: u32,
+    /// Body units held per caller, see [`CALLER_SLOTS`].
+    callers: Arc<CallerTable>,
     /// Requests waiting for a slot or for memory.
     waiting: AtomicUsize,
-    /// Shed because the queue was full, and because the wait ran out.
-    shed: LogEvery<2>,
+    /// Shed because the queue was full, because the wait ran out, and because the caller
+    /// held its share of the body budget.
+    shed: LogEvery<3>,
 }
 
 /// Why a request was turned away.
@@ -64,6 +88,67 @@ pub struct Admission {
 pub enum Shed {
     QueueFull,
     WaitedTooLong,
+    /// The caller already holds its share of the body budget ([`CALLER_BODY_SHARE`]).
+    CallerBudget,
+}
+
+/// Who a request body is counted against: the API key, or the client's address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BodyOwner {
+    Key(uuid::Uuid),
+    /// An IPv4 address, or the /64 of an IPv6 one (what one client usually gets).
+    Peer(IpAddr),
+}
+
+impl BodyOwner {
+    /// The owner for a client at `ip`.
+    pub fn peer(ip: IpAddr) -> BodyOwner {
+        match ip.to_canonical() {
+            IpAddr::V6(v6) => {
+                let prefix = u128::from(v6) & !((1u128 << 64) - 1);
+                BodyOwner::Peer(IpAddr::V6(prefix.into()))
+            }
+            v4 => BodyOwner::Peer(v4),
+        }
+    }
+}
+
+/// Body units held per caller: [`CALLER_SLOTS`] counters, callers hashed into two each.
+struct CallerTable {
+    hasher: std::collections::hash_map::RandomState,
+    slots: Box<[AtomicU32]>,
+}
+
+impl CallerTable {
+    fn new() -> CallerTable {
+        CallerTable {
+            hasher: std::collections::hash_map::RandomState::new(),
+            slots: (0..CALLER_SLOTS).map(|_| AtomicU32::new(0)).collect(),
+        }
+    }
+
+    fn slots_of(&self, owner: &BodyOwner) -> [u16; 2] {
+        let hash = self.hasher.hash_one(owner);
+        let mask = CALLER_SLOTS as u64 - 1;
+        let a = hash & mask;
+        let mut b = (hash >> 32) & mask;
+        if b == a {
+            b = (a + 1) & mask;
+        }
+        [a as u16, b as u16]
+    }
+
+    /// Adds `units` to both slots; returns what the caller held before (the smaller).
+    fn add(&self, [a, b]: [u16; 2], units: u32) -> u32 {
+        let before_a = self.slots[a as usize].fetch_add(units, Ordering::Relaxed);
+        let before_b = self.slots[b as usize].fetch_add(units, Ordering::Relaxed);
+        before_a.min(before_b)
+    }
+
+    fn sub(&self, [a, b]: [u16; 2], units: u32) {
+        self.slots[a as usize].fetch_sub(units, Ordering::Relaxed);
+        self.slots[b as usize].fetch_sub(units, Ordering::Relaxed);
+    }
 }
 
 /// Leave to render; dropping it frees the slot and the memory.
@@ -76,14 +161,25 @@ impl Admission {
     /// `concurrency` renders at once (at least 1), `max_queue` waiting, each for at most
     /// `max_wait`.
     pub fn new(concurrency: usize, max_queue: usize, max_wait: Duration) -> Admission {
+        Admission::with_body_budget(concurrency, max_queue, max_wait, BODY_BUDGET_BYTES)
+    }
+
+    /// Like [`new`](Self::new) with a body budget of `body_bytes` instead of
+    /// [`BODY_BUDGET_BYTES`] (for tests).
+    pub fn with_body_budget(concurrency: usize, max_queue: usize, max_wait: Duration, body_bytes: usize) -> Admission {
         let concurrency = concurrency.max(1);
+        let body_units = (body_bytes / BODY_UNIT_BYTES).clamp(1, Semaphore::MAX_PERMITS.min(u32::MAX as usize));
+        let caller_units = (body_units * CALLER_BODY_SHARE.0 / CALLER_BODY_SHARE.1).max(1);
         Admission {
             concurrency,
             max_queue,
             max_wait,
             slots: Arc::new(Semaphore::new(concurrency)),
             budget: Arc::new(Semaphore::new(RENDER_PERMITS)),
-            bodies: Arc::new(Semaphore::new(BODY_UNITS)),
+            bodies: Arc::new(Semaphore::new(body_units)),
+            body_units: body_units as u32,
+            caller_units: caller_units as u32,
+            callers: Arc::new(CallerTable::new()),
             waiting: AtomicUsize::new(0),
             shed: LogEvery::new(LOG_INTERVAL),
         }
@@ -116,6 +212,11 @@ impl Admission {
 
     pub fn max_wait(&self) -> Duration {
         self.max_wait
+    }
+
+    /// Body budget units free now.
+    pub fn available_body_units(&self) -> usize {
+        self.bodies.available_permits()
     }
 
     /// Whether a new request would be turned away now; checked before reading its body.
@@ -156,20 +257,44 @@ impl Admission {
         }
     }
 
+    /// A reservation for a body counted against `owner`'s share of the budget (`None`:
+    /// against the whole budget only).
+    pub fn body_reservation(&self, owner: Option<&BodyOwner>) -> BodyReservation {
+        BodyReservation {
+            permit: None,
+            units: 0,
+            caller: owner.map(|owner| (self.callers.clone(), self.callers.slots_of(owner))),
+        }
+    }
+
     /// Grows `reservation` to cover a body of `bytes` (capped at the whole budget, so one
     /// maximum-size body always fits once the others are done). Free budget is taken at
     /// once; otherwise this waits, at most the maximum wait. Most calls only compare.
+    /// A caller past its share ([`CALLER_BODY_SHARE`]) with other bodies in flight is
+    /// turned away at once.
     pub async fn reserve_body(&self, reservation: &mut BodyReservation, bytes: usize) -> Result<(), Shed> {
-        let needed = bytes.div_ceil(BODY_UNIT_BYTES).clamp(1, BODY_UNITS) as u32;
+        let needed = bytes.div_ceil(BODY_UNIT_BYTES).clamp(1, self.body_units as usize) as u32;
         if needed <= reservation.units {
             return Ok(());
         }
         let more = needed - reservation.units;
+        // The caller's share first: two atomic adds, undone if it is over.
+        if let Some((callers, slots)) = &reservation.caller {
+            let others = callers.add(*slots, more).saturating_sub(reservation.units);
+            if others > 0 && others + needed > self.caller_units {
+                callers.sub(*slots, more);
+                self.note(Shed::CallerBudget);
+                return Err(Shed::CallerBudget);
+            }
+        }
         let permit = match self.bodies.clone().try_acquire_many_owned(more) {
             Ok(permit) => permit,
             Err(_) => match tokio::time::timeout(self.max_wait, self.bodies.clone().acquire_many_owned(more)).await {
                 Ok(permit) => permit.expect("never closed"),
                 Err(_) => {
+                    if let Some((callers, slots)) = &reservation.caller {
+                        callers.sub(*slots, more);
+                    }
                     self.note(Shed::WaitedTooLong);
                     return Err(Shed::WaitedTooLong);
                 }
@@ -185,11 +310,12 @@ impl Admission {
 
     /// Counts a shed request; logs the totals at most every [`LOG_INTERVAL`].
     fn note(&self, shed: Shed) {
-        self.shed.add(&[(shed as usize, 1)], |[full, late]| {
+        self.shed.add(&[(shed as usize, 1)], |[full, late, caller]| {
             tracing::warn!(
-                "overloaded: answered {} render request(s) with 503 since the last report \
-                 ({full} found {} already waiting, {late} waited {} ms); rendering {} at once",
-                full + late,
+                "overloaded: turned away {} render request(s) since the last report \
+                 ({full} found {} already waiting, {late} waited {} ms, {caller} were from a client \
+                 holding its share of the body budget); rendering {} at once",
+                full + late + caller,
                 self.max_queue,
                 self.max_wait.as_millis(),
                 self.concurrency,
@@ -203,6 +329,18 @@ impl Admission {
 pub struct BodyReservation {
     permit: Option<OwnedSemaphorePermit>,
     units: u32,
+    /// The caller's slots in the caller table, when counted against a caller.
+    caller: Option<(Arc<CallerTable>, [u16; 2])>,
+}
+
+impl Drop for BodyReservation {
+    fn drop(&mut self) {
+        if let Some((callers, slots)) = &self.caller
+            && self.units > 0
+        {
+            callers.sub(*slots, self.units);
+        }
+    }
 }
 
 impl BodyReservation {
@@ -341,6 +479,51 @@ mod tests {
         let mut huge = BodyReservation::default();
         admission.reserve_body(&mut huge, usize::MAX).await.unwrap();
         assert_eq!(huge.units as usize, BODY_UNITS);
+        assert_eq!(admission.body_units as usize, BODY_UNITS);
+    }
+
+    #[tokio::test]
+    async fn one_caller_holds_at_most_its_share() {
+        // A 1 MiB budget: one caller may hold 2/5 of it (6 of 16 units).
+        let admission = Admission::with_body_budget(4, 4, Duration::from_millis(50), 16 * BODY_UNIT_BYTES);
+        assert_eq!(admission.caller_units, 6);
+        let attacker = BodyOwner::peer("203.0.113.7".parse().unwrap());
+        // Stalled bodies from one client: the first may grow past the share (its only body),
+        // later ones may not take it past the share, and are turned away at once.
+        let mut first = admission.body_reservation(Some(&attacker));
+        admission.reserve_body(&mut first, 5 * BODY_UNIT_BYTES).await.unwrap();
+        let mut second = admission.body_reservation(Some(&attacker));
+        admission.reserve_body(&mut second, BODY_UNIT_BYTES).await.unwrap();
+        let start = Instant::now();
+        let mut third = admission.body_reservation(Some(&attacker));
+        assert_eq!(admission.reserve_body(&mut third, BODY_UNIT_BYTES).await, Err(Shed::CallerBudget));
+        assert_eq!(admission.reserve_body(&mut second, 2 * BODY_UNIT_BYTES).await, Err(Shed::CallerBudget));
+        assert!(start.elapsed() < Duration::from_millis(40), "no waiting for the global budget");
+        // Another address of the same IPv6 /64 is the same client; another client is not.
+        let v6 = |ip: &str| BodyOwner::peer(ip.parse().unwrap());
+        assert_eq!(v6("2001:db8:1:2::1"), v6("2001:db8:1:2:ffff::9"));
+        assert_ne!(v6("2001:db8:1:2::1"), v6("2001:db8:1:3::1"));
+        assert_eq!(v6("::ffff:203.0.113.7"), attacker);
+        // Everyone else still finds the rest of the budget.
+        for i in 0..10u128 {
+            let other = BodyOwner::Key(uuid::Uuid::from_u128(i));
+            let mut small = admission.body_reservation(Some(&other));
+            admission.reserve_body(&mut small, 10).await.unwrap();
+        }
+        let mut big = admission.body_reservation(Some(&BodyOwner::Key(uuid::Uuid::nil())));
+        admission.reserve_body(&mut big, 10 * BODY_UNIT_BYTES).await.unwrap();
+        // Giving bodies back gives the share back.
+        drop((first, big));
+        admission.reserve_body(&mut second, 6 * BODY_UNIT_BYTES).await.unwrap();
+        drop(second);
+        assert!(admission.callers.slots.iter().all(|s| s.load(Ordering::Relaxed) == 0), "all returned");
+        // A caller's only body may still take the whole budget (a maximum-size upload).
+        let mut only = admission.body_reservation(Some(&attacker));
+        admission.reserve_body(&mut only, usize::MAX).await.unwrap();
+        assert_eq!(only.units, 16);
+        drop(only);
+        assert_eq!(admission.bodies.available_permits(), 16);
+        assert!(admission.callers.slots.iter().all(|s| s.load(Ordering::Relaxed) == 0));
     }
 
     #[tokio::test]

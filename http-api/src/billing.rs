@@ -5,10 +5,13 @@
 //!   verified offline; the console is never asked per request.
 //! - Every 30 s the revocation list is fetched from `ZPL_CONSOLE_INTERNAL_URL` with
 //!   `ZPL_CONSOLE_TOKEN`: revoked keys get 401, live keys of suspended organisations 402.
-//!   When the console is unreachable the last list stays in force. Until a first list
-//!   has loaded (a new pod while the console is down), requests are still served, as
-//!   availability comes first, but not billed: no usage is recorded for them and
-//!   `X-Labels-Billed` is 0, since a revoked key may be among them.
+//!   When the console is unreachable the last list stays in force. At startup the server
+//!   waits for the first fetch before it accepts requests, at most [`FIRST_FETCH_WAIT`]
+//!   (see [`BillingSetup::first_revocations`]), so a pod normally starts with the list in
+//!   force. If that fetch fails (a new pod while the console is down), it starts anyway:
+//!   requests are served, as availability comes first, but not billed until a list loads:
+//!   no usage is recorded for them and `X-Labels-Billed` is 0, since a revoked key may be
+//!   among them.
 //! - Rendered requests are added up per key and format in memory and published to the
 //!   `zpl.usage` exchange on `ZPL_AMQP_URL` once per window (`ZPL_USAGE_WINDOW_MS`,
 //!   default 1000), one message per key and format, see [`crate::usage`]. The response
@@ -33,6 +36,11 @@ use crate::rate_limit::{Decision, RateLimiter, DEFAULT_BURST, DEFAULT_PER_SECOND
 use crate::usage::{Publisher, Usage, DEFAULT_WINDOW};
 
 const REVOCATION_INTERVAL: Duration = Duration::from_secs(30);
+/// HTTP timeout of a revocation list fetch.
+pub const REVOCATION_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest startup waits for the first revocation list: the fetch's timeout, and a little
+/// for the client to start.
+pub const FIRST_FETCH_WAIT: Duration = Duration::from_secs(11);
 /// Verified keys remembered, so a caller's next request skips the signature check.
 const VERIFIED_CAPACITY: usize = 4096;
 /// Namespace for request ids derived from `Idempotency-Key` and the request's content,
@@ -51,6 +59,39 @@ pub struct Billing {
     usage: Option<Arc<Usage>>,
     rate_limit: Option<RateLimiter>,
     console_url: String,
+}
+
+/// What [`Billing::from_env`] starts.
+pub struct BillingSetup {
+    pub billing: Arc<Billing>,
+    /// Publishes usage to RabbitMQ; finish it at shutdown.
+    pub publisher: Option<Publisher>,
+    /// Resolves once the first revocation list fetch is done (`true`: it loaded); `None`
+    /// without a console. See [`wait_for_first_revocations`].
+    pub first_revocations: Option<tokio::sync::oneshot::Receiver<bool>>,
+}
+
+/// Waits for the first revocation list fetch, at most `max_wait`; whether a list loaded.
+/// Never fails startup: without a list, requests are served unbilled until one loads.
+pub async fn wait_for_first_revocations(first: tokio::sync::oneshot::Receiver<bool>, max_wait: Duration) -> bool {
+    match tokio::time::timeout(max_wait, first).await {
+        Ok(Ok(true)) => {
+            tracing::info!("revocation list loaded");
+            true
+        }
+        Ok(Ok(false) | Err(_)) => {
+            tracing::warn!("no revocation list at startup: serving requests without billing them until one loads");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                "the revocation list did not load within {} s of startup: serving requests without billing them \
+                 until one loads",
+                max_wait.as_secs()
+            );
+            false
+        }
+    }
 }
 
 #[derive(Default)]
@@ -81,8 +122,9 @@ fn var(name: &str) -> Option<String> {
 impl Billing {
     /// From the environment; `None` when `ZPL_KEYS_PUBLIC_KEYS` is unset (no API keys,
     /// as for local use). Starts the revocation and usage tasks; the server finishes the
-    /// usage publisher (when there is one) at shutdown to publish what is left.
-    pub fn from_env() -> Result<Option<(Arc<Billing>, Option<Publisher>)>, String> {
+    /// usage publisher (when there is one) at shutdown to publish what is left, and waits
+    /// for [`BillingSetup::first_revocations`] before it accepts requests.
+    pub fn from_env() -> Result<Option<BillingSetup>, String> {
         let Some(keys) = var("ZPL_KEYS_PUBLIC_KEYS") else { return Ok(None) };
         let verifier = Verifier::from_config(&keys).map_err(|e| format!("ZPL_KEYS_PUBLIC_KEYS: {e}"))?;
         let console_url = var("ZPL_CONSOLE_URL").unwrap_or_else(|| "https://caretly.dev/console".into());
@@ -112,14 +154,29 @@ impl Billing {
             }
         };
         let billing = Arc::new(Billing::new(verifier, usage, rate_limit, console_url));
-        match (var("ZPL_CONSOLE_INTERNAL_URL"), var("ZPL_CONSOLE_TOKEN")) {
-            (Some(url), Some(token)) => {
-                billing.await_revocations();
-                tokio::spawn(poll_revocations(Arc::downgrade(&billing), url, token));
+        let first_revocations = match (var("ZPL_CONSOLE_INTERNAL_URL"), var("ZPL_CONSOLE_TOKEN")) {
+            (Some(url), Some(token)) => Some(billing.poll_revocations(url, token, REVOCATION_FETCH_TIMEOUT)),
+            _ => {
+                tracing::warn!("ZPL_CONSOLE_INTERNAL_URL / ZPL_CONSOLE_TOKEN not set: revoked keys keep working");
+                None
             }
-            _ => tracing::warn!("ZPL_CONSOLE_INTERNAL_URL / ZPL_CONSOLE_TOKEN not set: revoked keys keep working"),
-        }
-        Ok(Some((billing, publisher)))
+        };
+        Ok(Some(BillingSetup { billing, publisher, first_revocations }))
+    }
+
+    /// Polls the console's revocation list at `url` every [`REVOCATION_INTERVAL`], each
+    /// fetch timing out after `fetch_timeout`; requests are not billed until a list has
+    /// loaded. The receiver resolves when the first fetch is done: `true` if it loaded.
+    pub fn poll_revocations(
+        self: &Arc<Self>,
+        url: String,
+        token: String,
+        fetch_timeout: Duration,
+    ) -> tokio::sync::oneshot::Receiver<bool> {
+        self.await_revocations();
+        let (first, first_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(poll_revocations(Arc::downgrade(self), url, token, fetch_timeout, first));
+        first_rx
     }
 
     /// For tests: keys only, no console or RabbitMQ, the default rate limit.
@@ -318,12 +375,22 @@ fn unauthorized(message: String) -> Response {
     response
 }
 
-async fn poll_revocations(billing: std::sync::Weak<Billing>, url: String, token: String) {
+async fn poll_revocations(
+    billing: std::sync::Weak<Billing>,
+    url: String,
+    token: String,
+    fetch_timeout: Duration,
+    first: tokio::sync::oneshot::Sender<bool>,
+) {
     let url = format!("{}/internal/revocations", url.trim_end_matches('/'));
-    let http = match reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
+    let http = match reqwest::Client::builder().timeout(fetch_timeout).build() {
         Ok(http) => http,
-        Err(e) => return tracing::error!("revocation client: {e}"),
+        Err(e) => {
+            let _ = first.send(false);
+            return tracing::error!("revocation client: {e}");
+        }
     };
+    let mut first = Some(first);
     let mut tick = tokio::time::interval(REVOCATION_INTERVAL);
     let mut failing = false;
     loop {
@@ -354,6 +421,9 @@ async fn poll_revocations(billing: std::sync::Weak<Billing>, url: String, token:
                 failing = true;
             }
             Err(_) => {}
+        }
+        if let Some(first) = first.take() {
+            let _ = first.send(billing.revocations_loaded());
         }
     }
 }

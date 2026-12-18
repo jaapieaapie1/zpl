@@ -22,9 +22,13 @@
 //!   400 and any other encoding a 415, whose `Accept-Encoding` lists the supported ones.
 //!   Bodies being read share a memory budget ([`admission::BODY_BUDGET_BYTES`]), taken as
 //!   the (decompressed) bytes arrive: when many large bodies arrive at once, the later ones
-//!   wait for it and are shed with 503 like an overloaded render.
-//! - A body that sends nothing for [`BODY_IDLE_TIMEOUT`] gets 408, as does a request not
-//!   answered within [`REQUEST_TIMEOUT`] (reading, queueing and rendering together).
+//!   wait for it and are shed with 503 like an overloaded render. One client (API key, or
+//!   address without keys) may hold at most [`admission::CALLER_BODY_SHARE`] of it: past
+//!   that, its further requests get 429 with `Retry-After: 1` until its bodies are done.
+//! - A body that sends nothing for [`BODY_IDLE_TIMEOUT`] gets 408, as does one not read in
+//!   full within its read deadline ([`body_read_deadline`]: [`BODY_READ_FLOOR`] plus time
+//!   for its `Content-Length` at [`MIN_UPLOAD_RATE`]), and a request not answered within
+//!   [`REQUEST_TIMEOUT`] (reading, queueing and rendering together).
 //! - Add `timings` (`?timings` or `?format=png&timings=1`) to get a `Server-Timing` header
 //!   with the duration of each stage, which browser devtools display as well. `read`
 //!   includes decompressing the body.
@@ -49,6 +53,7 @@ pub mod billing;
 pub mod console;
 mod log_every;
 pub mod rate_limit;
+pub mod server;
 pub mod telemetry;
 pub mod usage;
 
@@ -60,11 +65,11 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::multipart::MultipartError;
-use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Query, Request};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Multipart, Query, Request};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use admission::{Admission, BodyReservation, Shed};
+use admission::{Admission, BodyOwner, BodyReservation, Shed};
 use axum::{Extension, Router};
 use billing::Billing;
 use pdf_renderer::PdfRenderer;
@@ -87,6 +92,26 @@ pub const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest a `/render` request may take in all, upload, queue and render included, before
 /// it gets 408. A maximum-size batch renders in seconds; this leaves room for slow uploads.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// The least time a body gets to arrive in full: a trickling client (empty deflate blocks
+/// every few seconds keep [`BODY_IDLE_TIMEOUT`] from firing) cannot hold its share of the
+/// body budget for longer than its read deadline, see [`body_read_deadline`].
+pub const BODY_READ_FLOOR: Duration = Duration::from_secs(30);
+/// Bodies without a `Content-Length` (chunked) get this long.
+pub const BODY_READ_UNSIZED: Duration = Duration::from_secs(60);
+/// The slowest upload, in bytes a second on the wire, a sized body is given time for on
+/// top of [`BODY_READ_FLOOR`].
+pub const MIN_UPLOAD_RATE: u64 = 256 * 1024;
+
+/// How long a body of `content_length` bytes on the wire (as sent, so compressed when it
+/// is) may take to arrive: [`BODY_READ_FLOOR`] plus the time at [`MIN_UPLOAD_RATE`], or
+/// [`BODY_READ_UNSIZED`] without a length; never more than [`REQUEST_TIMEOUT`].
+pub fn body_read_deadline(content_length: Option<u64>) -> Duration {
+    let deadline = match content_length {
+        Some(len) => BODY_READ_FLOOR + Duration::from_secs(len / MIN_UPLOAD_RATE),
+        None => BODY_READ_UNSIZED,
+    };
+    deadline.min(REQUEST_TIMEOUT)
+}
 
 /// The playground's files: `ZPL_PLAYGROUND_DIR`, or `zpl-wasm/www` in this repository.
 pub fn playground_dir() -> PathBuf {
@@ -453,11 +478,25 @@ async fn budgeted_text(
 /// 503 for a request turned away under load. With `timings`, `Server-Timing` gives the
 /// stages so far and the reason.
 fn overloaded(shed: Shed, stages: Option<Vec<(&'static str, Duration)>>, start: Instant) -> Response {
-    let (reason, message) = match shed {
-        Shed::QueueFull => ("queue full", "The renderer is busy: too many requests are waiting. Retry after 1 s."),
-        Shed::WaitedTooLong => ("waited too long", "The renderer is busy: the request waited too long. Retry after 1 s."),
+    let (status, reason, message) = match shed {
+        Shed::QueueFull => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "queue full",
+            "The renderer is busy: too many requests are waiting. Retry after 1 s.",
+        ),
+        Shed::WaitedTooLong => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "waited too long",
+            "The renderer is busy: the request waited too long. Retry after 1 s.",
+        ),
+        Shed::CallerBudget => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "client body budget",
+            "Too much request data in flight from this client: wait for your other requests to finish. \
+             Retry after 1 s.",
+        ),
     };
-    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, message);
+    let mut response = error(status, message);
     response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     if let Some(mut stages) = stages {
         stages.push(("total", start.elapsed()));
@@ -520,15 +559,30 @@ async fn render(
         Some(_) => return error(StatusCode::BAD_REQUEST, "dpmm must be 6, 8, 12 or 24 (dots per millimetre)"),
     };
 
-    // The body's share of the body budget, held until the render is done.
-    let mut reservation = BodyReservation::default();
+    // The body's share of the body budget, held until the render is done, counted against
+    // the caller's share: its key, or without keys its address (when served over a socket).
+    let owner = match &caller {
+        Some(caller) => Some(BodyOwner::Key(caller.key_id)),
+        None => request.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| BodyOwner::peer(c.0.ip())),
+    };
+    let mut reservation = admission.body_reservation(owner.as_ref());
     let shed_while_reading = |shed| overloaded(shed, timings_enabled.then(|| vec![("read", start.elapsed())]), start);
+    // As sent: before decompression, the layer below leaves the header in place.
+    let content_length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let read_deadline = body_read_deadline(content_length);
     let input = if is_multipart(request.headers()) {
         let multipart = match Multipart::from_request(request, &()).await {
             Ok(multipart) => multipart,
             Err(rejection) => return rejection.into_response(),
         };
-        match read_files(multipart, &admission, &mut reservation).await {
+        // Completes on the first poll for a body already received: no timer then.
+        let read = tokio::time::timeout(read_deadline, read_files(multipart, &admission, &mut reservation)).await;
+        let Ok(read) = read else { return body_too_slow(read_deadline) };
+        match read {
             Ok(files) if files.is_empty() => {
                 return error(StatusCode::BAD_REQUEST, "no ZPL files in the form; send them as `file` parts")
             }
@@ -543,7 +597,9 @@ async fn render(
             Err(ReadError::Body(e)) => return error(e.status(), format!("failed to read form: {}", e.body_text())),
         }
     } else {
-        match read_body(request.into_body(), &admission, &mut reservation).await {
+        let read = tokio::time::timeout(read_deadline, read_body(request.into_body(), &admission, &mut reservation)).await;
+        let Ok(read) = read else { return body_too_slow(read_deadline) };
+        match read {
             Ok(zpl) => Input::Label(zpl),
             Err(ReadError::Shed(shed)) => return shed_while_reading(shed),
             Err(ReadError::TooLarge) => return too_large(),
@@ -643,6 +699,11 @@ async fn render(
 
 fn too_large() -> Response {
     error(StatusCode::PAYLOAD_TOO_LARGE, format!("body exceeds {MAX_BODY_BYTES} bytes"))
+}
+
+fn body_too_slow(deadline: Duration) -> Response {
+    let seconds = deadline.as_secs();
+    error(StatusCode::REQUEST_TIMEOUT, format!("the request body did not arrive in full within {seconds} s"))
 }
 
 fn body_timed_out() -> Response {
@@ -959,6 +1020,63 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::OK);
                 assert!(response.headers().get("ratelimit-remaining").is_none());
             }
+        }
+
+        /// A console at a local address whose `/internal/revocations` revokes key 0xb (LIVE
+        /// and TEST), or never answers when `hang`.
+        async fn console(hang: bool) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let router = Router::new().route(
+                "/internal/revocations",
+                get(move || async move {
+                    if hang {
+                        std::future::pending::<()>().await;
+                    }
+                    axum::Json(serde_json::json!({ "revoked": [{ "key_id": uuid::Uuid::from_u128(0xb) }] }))
+                }),
+            );
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            url
+        }
+
+        #[tokio::test]
+        async fn startup_waits_for_the_first_revocation_list() {
+            let (billing, usage) = billing();
+            let first = billing.poll_revocations(console(false).await, "token".into(), Duration::from_secs(5));
+            assert!(!billing.revocations_loaded(), "not before the first fetch");
+            assert!(crate::billing::wait_for_first_revocations(first, Duration::from_secs(10)).await);
+            // In force from the first request: the revoked key is refused, nothing billed.
+            let response = send(&billing, "/render", Some(LIVE), &[]).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(usage.is_empty());
+        }
+
+        #[tokio::test]
+        async fn startup_without_the_console_serves_unbilled() {
+            // A console that never answers: the wait ends with the fetch's timeout.
+            let (billing, usage) = billing();
+            let start = Instant::now();
+            let first = billing.poll_revocations(console(true).await, "token".into(), Duration::from_millis(200));
+            assert!(!crate::billing::wait_for_first_revocations(first, Duration::from_secs(10)).await);
+            assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+            let response = send(&billing, "/render", Some(LIVE), &[]).await;
+            assert_eq!(response.status(), StatusCode::OK, "served while the list is unknown");
+            assert_eq!(response.headers()["x-labels-billed"], "0");
+            assert!(usage.is_empty());
+
+            // Nothing listening: fails at once. And a wait that runs out never blocks startup.
+            let (billing, _) = self::billing();
+            let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", closed.local_addr().unwrap());
+            drop(closed);
+            let first = billing.poll_revocations(url, "token".into(), Duration::from_secs(5));
+            assert!(!crate::billing::wait_for_first_revocations(first, Duration::from_secs(10)).await);
+            let first = billing.poll_revocations(console(true).await, "token".into(), Duration::from_secs(30));
+            let start = Instant::now();
+            assert!(!crate::billing::wait_for_first_revocations(first, Duration::from_millis(100)).await);
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert_eq!(send(&billing, "/render", Some(LIVE), &[]).await.status(), StatusCode::OK);
         }
 
         #[tokio::test]
@@ -1411,6 +1529,95 @@ mod tests {
         let request = Request::post("/render").body(Body::from_stream(stalled)).unwrap();
         let response = router().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn stalled_uploads_from_one_client_do_not_starve_others() {
+        // The verifier's attack, scaled down: one client sends gzip bodies that inflate to
+        // most of a 2 MiB body budget between them, then stall. Others are still served at
+        // once, and the client's own extra bodies are turned away instead of piling up.
+        let budget = 2 << 20;
+        let admission = Arc::new(Admission::with_body_budget(4, 16, Duration::from_millis(300), budget));
+        let router = router_with_admission(&playground_dir(), None, admission.clone());
+        let attacker: std::net::SocketAddr = "198.51.100.9:40000".parse().unwrap();
+        let stalled_bomb = || {
+            use futures_util::StreamExt;
+            let mut compress = flate2::Compress::new(flate2::Compression::best(), false);
+            let mut deflated = Vec::with_capacity(64 * 1024);
+            compress.compress_vec(&[0xFF; 600 * 1024], &mut deflated, flate2::FlushCompress::Sync).unwrap();
+            let gzip = [&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff][..], &deflated].concat();
+            let stream = futures_util::stream::once(async move { Ok::<_, Infallible>(gzip) })
+                .chain(futures_util::stream::pending());
+            Body::from_stream(stream)
+        };
+        let mut stalled = Vec::new();
+        for _ in 0..5 {
+            let request = Request::post("/render")
+                .header(header::CONTENT_ENCODING, "gzip")
+                .extension(ConnectInfo(attacker))
+                .body(stalled_bomb())
+                .unwrap();
+            stalled.push(tokio::spawn(router.clone().oneshot(request)));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let held = budget / admission::BODY_UNIT_BYTES - admission_available(&admission);
+        assert!(held * admission::BODY_UNIT_BYTES <= budget * 2 / 5, "the client holds {held} units");
+
+        let start = Instant::now();
+        let other: std::net::SocketAddr = "192.0.2.1:50000".parse().unwrap();
+        let request = Request::post("/render").extension(ConnectInfo(other)).body(Body::from(LABEL)).unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(start.elapsed() < Duration::from_millis(250), "served without waiting: {:?}", start.elapsed());
+
+        let mut refused = 0;
+        for task in &stalled {
+            if task.is_finished() {
+                refused += 1;
+            }
+        }
+        assert!(refused >= 3, "{refused} of the client's bodies were turned away");
+        for task in stalled {
+            if task.is_finished() {
+                let response = task.await.unwrap().unwrap();
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            } else {
+                task.abort();
+            }
+        }
+    }
+
+    fn admission_available(admission: &Admission) -> usize {
+        admission.available_body_units()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trickled_body_hits_the_read_deadline() {
+        // A body that keeps the idle timeout at bay with an empty frame every 10 s (like
+        // empty deflate sync-flush blocks) is cut off at its read deadline, well before
+        // the request timeout.
+        let start = tokio::time::Instant::now();
+        let first = futures_util::stream::once(async { Ok::<_, Infallible>(b"^XA".to_vec()) });
+        let trickle = futures_util::stream::unfold((), |()| async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Some((Ok::<_, Infallible>(Vec::new()), ()))
+        });
+        use futures_util::StreamExt;
+        let request = Request::post("/render").body(Body::from_stream(first.chain(trickle))).unwrap();
+        let response = router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= BODY_READ_UNSIZED && elapsed < BODY_READ_UNSIZED + Duration::from_secs(1), "{elapsed:?}");
+        assert!(String::from_utf8(body_bytes(response).await).unwrap().contains("did not arrive in full"));
+    }
+
+    #[test]
+    fn read_deadline_scales_with_size() {
+        assert_eq!(body_read_deadline(Some(100)), BODY_READ_FLOOR);
+        assert_eq!(body_read_deadline(Some(10 * MIN_UPLOAD_RATE)), BODY_READ_FLOOR + Duration::from_secs(10));
+        assert_eq!(body_read_deadline(Some(MAX_BODY_BYTES as u64)), REQUEST_TIMEOUT);
+        assert_eq!(body_read_deadline(None), BODY_READ_UNSIZED);
     }
 
     async fn post_with(router: &Router, uri: &str, body: &'static str) -> Response {

@@ -23,8 +23,12 @@ pub(crate) struct PdfSurface {
     pub fonts: UsedFonts,
     /// ^GF bitmaps; each becomes an /ImageMask XObject named `Im{index}`.
     pub images: Vec<ImageMask>,
-    /// (width, hash of data) -> index of the first image in `images` with that key, so a
-    /// repeated bitmap is found without comparing it against every stored one.
+    /// (width, data length) -> (index of the first image of that size, whether that size's
+    /// images are in `image_index`). A size is hashed only once a second, different bitmap
+    /// of it shows up, so a label's lone bitmap (or its ^PQ copies) is never hashed.
+    image_sizes: HashMap<(u32, usize), (usize, bool)>,
+    /// (width, hash of data) -> index of the first image in `images` with that key, for the
+    /// hashed sizes, so a repeated bitmap is found without comparing it against every stored one.
     image_index: HashMap<(u32, u64), usize>,
     /// Set when a reverse (^FR) element used the `/GsDiff` difference blend state.
     pub uses_difference: bool,
@@ -46,6 +50,7 @@ impl PdfSurface {
             page_size: (0.0, 0.0),
             fonts: UsedFonts::default(),
             images: Vec::new(),
+            image_sizes: HashMap::new(),
             image_index: HashMap::new(),
             uses_difference: false,
             text_font: None,
@@ -58,22 +63,40 @@ impl PdfSurface {
 
 impl PdfSurface {
     /// Index of `mask` in `images`, added if no equal bitmap is stored yet. Equal means same
-    /// width and data (which fixes the height). Bytes are compared only on a hash match; a
-    /// hash collision falls back to the full scan, so the result is that of a linear search.
+    /// width and data (which fixes the height). The first bitmap of a size is compared
+    /// directly; past that, bytes are compared only on a hash match, and a hash collision
+    /// falls back to the full scan, so the result is that of a linear search.
     fn image_index_of(&mut self, mask: ImageMask) -> usize {
         let same = |m: &ImageMask| m.width == mask.width && m.data == mask.data;
-        let key = (mask.width, hash_bytes(&mask.data));
-        let found = match self.image_index.get(&key) {
-            Some(&i) if same(&self.images[i]) => Some(i),
-            Some(_) => self.images.iter().position(same),
-            None => None,
-        };
-        found.unwrap_or_else(|| {
-            let index = self.images.len();
-            self.image_index.entry(key).or_insert(index);
-            self.images.push(mask);
-            index
-        })
+        let index = self.images.len();
+        match self.image_sizes.get_mut(&(mask.width, mask.data.len())) {
+            None => {
+                self.image_sizes.insert((mask.width, mask.data.len()), (index, false));
+            }
+            Some((first, hashed)) => {
+                let first = *first;
+                if same(&self.images[first]) {
+                    return first;
+                }
+                // Until now this size held only `first`: index it before looking up.
+                if !*hashed {
+                    *hashed = true;
+                    self.image_index.insert((mask.width, hash_bytes(&self.images[first].data)), first);
+                }
+                let key = (mask.width, hash_bytes(&mask.data));
+                let found = match self.image_index.get(&key) {
+                    Some(&i) if same(&self.images[i]) => Some(i),
+                    Some(_) => self.images.iter().position(same),
+                    None => None,
+                };
+                if let Some(i) = found {
+                    return i;
+                }
+                self.image_index.entry(key).or_insert(index);
+            }
+        }
+        self.images.push(mask);
+        index
     }
 }
 

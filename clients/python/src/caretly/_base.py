@@ -87,7 +87,12 @@ class BaseClient:
     ) -> None:
         if max_retries < 0:
             raise ValueError("max_retries must be 0 or more")
-        self.api_key = api_key or os.environ.get(API_KEY_ENV) or None
+        if api_key is None:
+            api_key = os.environ.get(API_KEY_ENV)
+        # An explicit empty key means "send none" (as in the other clients); only None reads the
+        # environment. Surrounding whitespace (a trailing newline from a file or secret store) is
+        # dropped, as the Rust, Java and C# clients do.
+        self.api_key = (api_key or "").strip() or None
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
@@ -299,9 +304,19 @@ def error_from_response(response: httpx.Response) -> APIError:
 
 
 def error_from_transport(exc: httpx.TransportError) -> APIConnectionError:
+    if isinstance(exc, httpx.LocalProtocolError):
+        # The HTTP client refused to send the request, typically because a header value is
+        # invalid. Its message quotes the header, which may be the Authorization header with the
+        # API key, so it is never copied.
+        return APIConnectionError("the request could not be sent: it has an invalid header (check the API key)")
     if isinstance(exc, httpx.TimeoutException):
         return APITimeoutError(f"request timed out: {exc}")
     return APIConnectionError(f"connection error: {exc}")
+
+
+def transport_cause(exc: httpx.TransportError) -> Optional[BaseException]:
+    """The exception to chain from: ``None`` when its text may quote a header (and the API key)."""
+    return None if isinstance(exc, httpx.LocalProtocolError) else exc
 
 
 def is_retryable_transport_error(exc: httpx.TransportError) -> bool:

@@ -178,6 +178,28 @@ class CaretlyClientTest {
     }
 
     @Test
+    void emptyKeySendsNoneAndIgnoresEnvironment() {
+        server.enqueue(Reply.pdf(PDF));
+        CaretlyClient client = client().apiKey("").env(Map.of("CARETLY_API_KEY", "zpl_live_env")::get).build();
+        assertFalse(client.hasApiKey());
+        client.render(ZPL);
+        assertNull(server.last().header("Authorization"));
+    }
+
+    @Test
+    void blankKeySendsNoneAndIgnoresEnvironment() {
+        CaretlyClient client = client().apiKey(" \n").env(Map.of("CARETLY_API_KEY", "zpl_live_env")::get).build();
+        assertFalse(client.hasApiKey());
+    }
+
+    @Test
+    void trimsKey() {
+        server.enqueue(Reply.pdf(PDF));
+        client().apiKey(" zpl_live_xyz\n").build().render(ZPL);
+        assertEquals("Bearer zpl_live_xyz", server.last().header("Authorization"));
+    }
+
+    @Test
     void sendsNoKeyWithoutOne() {
         server.enqueue(Reply.pdf(PDF));
         CaretlyClient client = client().apiKey(null).build();

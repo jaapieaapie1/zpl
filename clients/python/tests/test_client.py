@@ -86,6 +86,47 @@ def test_no_api_key_sends_no_authorization(harness: Harness) -> None:
     assert "authorization" not in harness.requests[0].headers
 
 
+def test_empty_api_key_sends_no_authorization_and_ignores_environment(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CARETLY_API_KEY", "zpl_test_env")
+    client = harness.client(lambda r: ok(), api_key="")
+    harness.call(client, "render", LABEL)
+    assert "authorization" not in harness.requests[0].headers
+
+
+def test_api_key_whitespace_stripped(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = harness.client(lambda r: ok(), api_key=" zpl_live_xyz\n")
+    harness.call(client, "render", LABEL)
+    assert harness.requests[0].headers["authorization"] == "Bearer zpl_live_xyz"
+    monkeypatch.setenv("CARETLY_API_KEY", "zpl_test_env\r\n")
+    client = harness.client(lambda r: ok(), api_key=None)
+    harness.call(client, "render", LABEL)
+    assert harness.requests[1].headers["authorization"] == "Bearer zpl_test_env"
+
+
+def test_whitespace_only_api_key_sends_no_authorization(harness: Harness) -> None:
+    client = harness.client(lambda r: ok(), api_key=" \n")
+    harness.call(client, "render", LABEL)
+    assert "authorization" not in harness.requests[0].headers
+
+
+@pytest.mark.parametrize("method", ["render", "health"])
+def test_invalid_header_error_does_not_leak_api_key(harness: Harness, method: str) -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        # What httpx raises (from h11) for a header value with a newline in it.
+        raise httpx.LocalProtocolError("Illegal header value b'Bearer zpl_live_se\\ncret'")
+
+    client = harness.client(refuse, api_key="zpl_live_se\ncret")
+    args = (LABEL,) if method == "render" else ()
+    with pytest.raises(caretly.APIConnectionError) as info:
+        harness.call(client, method, *args)
+    assert "zpl_live_se" not in str(info.value)
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__
+    assert len(harness.requests) == 1  # a refused request is not retried
+
+
 def test_gzip_option(harness: Harness) -> None:
     client = harness.client(lambda r: ok())
     harness.call(client, "render", LABEL, compress=True)

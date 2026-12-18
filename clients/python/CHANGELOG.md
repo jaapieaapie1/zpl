@@ -4,6 +4,17 @@ All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- An explicitly empty `api_key` now sends no `Authorization` header instead of reading
+  `CARETLY_API_KEY`; only `api_key=None` reads the environment, as in the other clients.
+- The API key is stripped of surrounding whitespace (such as a trailing newline).
+- A request the HTTP client refuses to send because of an invalid header no longer copies the
+  `httpx` error text, which quoted the `Authorization` header and so the API key, into the
+  `APIConnectionError` message or its `__cause__`.
+
 ## [0.1.0] - 2026-10-27
 
 ### Added

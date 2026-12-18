@@ -6,18 +6,18 @@
 #[tokio::main]
 async fn main() {
     let telemetry = zpl_http_api::telemetry::init();
-    raise_open_files_limit();
+    let open_files_limit = raise_open_files_limit();
     let addr = std::env::var("ZPL_API_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".to_string());
 
     let billing = zpl_http_api::billing::Billing::from_env().unwrap_or_else(|e| {
         tracing::error!("{e}");
         std::process::exit(1);
     });
-    let (billing, publisher) = match billing {
-        Some((billing, publisher)) => (Some(billing), publisher),
+    let (billing, publisher, first_revocations) = match billing {
+        Some(setup) => (Some(setup.billing), setup.publisher, setup.first_revocations),
         None => {
             tracing::info!("API keys are off (ZPL_KEYS_PUBLIC_KEYS is not set)");
-            (None, None)
+            (None, None, None)
         }
     };
 
@@ -32,13 +32,30 @@ async fn main() {
         admission.max_wait().as_millis()
     );
 
+    let serve_config = zpl_http_api::server::ServeConfig::from_env(open_files_limit, DRAIN_TIMEOUT)
+        .unwrap_or_else(|e| {
+            tracing::error!("{e}");
+            std::process::exit(1);
+        });
+
+    // Warm up while the first revocation list loads (that runs on another worker).
     zpl_http_api::warm_up();
+    // Start with the revocation list in force when the console answers in time; without
+    // it, serve anyway (unbilled until a list loads). Nothing listens until then, so
+    // readiness probes only pass after this.
+    if let Some(first) = first_revocations {
+        zpl_http_api::billing::wait_for_first_revocations(first, zpl_http_api::billing::FIRST_FETCH_WAIT).await;
+    }
 
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap_or_else(|e| {
         tracing::error!("Failed to bind {addr}: {e}");
         std::process::exit(1);
     });
-    tracing::info!("Listening on http://{addr}");
+    tracing::info!(
+        "Listening on http://{addr} (at most {} connections, request heads within {} s)",
+        serve_config.max_connections,
+        serve_config.header_read_timeout.as_secs()
+    );
 
     let mut router =
         zpl_http_api::router_with_admission(&zpl_http_api::playground_dir(), billing, std::sync::Arc::new(admission));
@@ -48,22 +65,8 @@ async fn main() {
     // Stop accepting on SIGTERM and let open requests finish, but only for DRAIN_TIMEOUT:
     // a client holding a connection open must not keep the usage below from publishing
     // before Kubernetes kills the pod.
-    let (signalled, on_signal) = tokio::sync::oneshot::channel::<()>();
-    let serve = axum::serve(listener, router).with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        let _ = signalled.send(());
-    });
-    let drain_deadline = async move {
-        match on_signal.await {
-            Ok(()) => tokio::time::sleep(DRAIN_TIMEOUT).await,
-            Err(_) => std::future::pending().await,
-        }
-    };
-    tokio::select! {
-        result = std::future::IntoFuture::into_future(serve) => result.expect("server error"),
-        () = drain_deadline => tracing::warn!(
-            "requests still open {} s after the shutdown signal: closing them", DRAIN_TIMEOUT.as_secs()
-        ),
+    if !zpl_http_api::server::serve(listener, router, serve_config, shutdown_signal()).await {
+        tracing::warn!("requests still open {} s after the shutdown signal: closing them", DRAIN_TIMEOUT.as_secs());
     }
 
     // Publish the usage still adding up, then flush telemetry, all within the shutdown
@@ -114,27 +117,35 @@ async fn shutdown_signal() {
 /// open files. Under load (ingress keep-alive pools plus new connections) the server
 /// reached it: accept() failed with "too many open files", so new connections, the
 /// health checks included, hung while CPU sat idle. Raise the soft limit to the hard one.
+/// Returns the soft limit in force afterwards, when known (`None` also for unlimited).
 #[cfg(unix)]
-fn raise_open_files_limit() {
+fn raise_open_files_limit() -> Option<u64> {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // rlim_t is u64 on the targets built for, but not on every Unix.
+    #[allow(clippy::unnecessary_cast)]
+    let known = |n: libc::rlim_t| (n != libc::RLIM_INFINITY).then_some(n as u64);
     // SAFETY: getrlimit/setrlimit only read and write the struct passed in.
     unsafe {
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
             tracing::warn!("Could not read the open-files limit: {}", std::io::Error::last_os_error());
-            return;
+            return None;
         }
         if limit.rlim_cur >= limit.rlim_max {
-            return;
+            return known(limit.rlim_cur);
         }
         let soft = limit.rlim_cur;
         limit.rlim_cur = limit.rlim_max;
         if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
             tracing::info!("Open-files limit raised from {soft} to {}", limit.rlim_max);
+            known(limit.rlim_max)
         } else {
             tracing::warn!("Could not raise the open-files limit from {soft}: {}", std::io::Error::last_os_error());
+            known(soft)
         }
     }
 }
 
 #[cfg(not(unix))]
-fn raise_open_files_limit() {}
+fn raise_open_files_limit() -> Option<u64> {
+    None
+}

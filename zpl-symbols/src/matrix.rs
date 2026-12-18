@@ -112,6 +112,14 @@ const DM_SIZES: [DmSize; 30] = [
 /// FNC1 marker in the unescaped DataMatrix input.
 const DM_FNC1: u16 = 256;
 
+/// Data codewords of the largest symbol (144 x 144).
+const DM_MAX_DATA: usize = 1558;
+/// Most input characters any symbol holds: two digits per ASCII codeword is the densest
+/// encodation (C40/Text take 2/3, EDIFACT 3/4, Base 256 one codeword per character).
+const DM_MAX_CHARS: usize = 2 * DM_MAX_DATA;
+/// Longest escape sequence (`<e>dNNN`) in the ^BX field data.
+const DM_MAX_ESCAPE: usize = 5;
+
 /// ^BX DataMatrix (ECC 200 only; quality param 0-140 other than 200 -> treat as 200).
 ///
 /// `rows`/`cols`: requested symbol size from ^BX params (0 = automatic smallest fit). As on
@@ -133,6 +141,10 @@ pub fn datamatrix(
     rectangular: bool,
     escape: Option<char>,
 ) -> Result<Matrix, EncodeError> {
+    // Reject data no symbol can hold before unescaping / encoding it.
+    if data.len() > DM_MAX_CHARS * DM_MAX_ESCAPE {
+        return Err(EncodeError::TooLong);
+    }
     let input: Vec<u16> = match escape {
         Some(e) if e.is_ascii() => dm_unescape(data, e as u8),
         _ => data.iter().map(|&b| u16::from(b)).collect(),
@@ -149,6 +161,9 @@ fn dm_codewords(
     cols: u32,
     rectangular: bool,
 ) -> Result<(&'static DmSize, Vec<u8>), EncodeError> {
+    if input.len() > DM_MAX_CHARS {
+        return Err(EncodeError::TooLong);
+    }
     let enc = dm_encode(input);
     // The size must hold the codewords plus the pending values (as Labelary sizes it), and
     // the finished data.
@@ -394,6 +409,11 @@ fn dm_encode(input: &[u16]) -> DmEncoded {
     };
     let mut sp = 0;
     while sp < n {
+        // Codewords only grow from here on: once past the largest symbol nothing fits
+        // (the caller then finds no size), so stop encoding.
+        if out.len() > DM_MAX_DATA {
+            break;
+        }
         if mode == Base256 && next != Base256 {
             dm_close_b256(&mut out, b256_start);
         }
@@ -1283,6 +1303,9 @@ pub fn aztec(data: &[u8], ecc_percent: u32) -> Result<Matrix, EncodeError> {
     if data.is_empty() {
         return Err(EncodeError::InvalidData);
     }
+    if data.len() > AZTEC_MAX_CHARS {
+        return Err(EncodeError::TooLong);
+    }
     let bits = aztec_high_level(data);
     let fixed = match ecc_percent {
         101..=104 => Some((true, ecc_percent - 100)),
@@ -1306,6 +1329,12 @@ pub fn aztec(data: &[u8], ecc_percent: u32) -> Result<Matrix, EncodeError> {
     Ok(aztec_draw(layout))
 }
 
+/// Most input bytes any Aztec symbol can hold: the densest encodation is a punctuation pair
+/// (`". "`, `"\r\n"`, ...) in 5 bits, so more bytes than the largest symbol's (full range,
+/// 32 layers) bits / 2.5 never fit. Checked before the high-level encoding, which allocates
+/// its search table per input byte.
+const AZTEC_MAX_CHARS: usize = aztec_total_bits(32, false) as usize * 2 / 5;
+
 struct AztecLayout {
     compact: bool,
     layers: u32,
@@ -1318,7 +1347,7 @@ const AZTEC_WORD_SIZE: [u32; 33] = [
     12, 12, 12, 12, 12, 12, 12,
 ];
 
-fn aztec_total_bits(layers: u32, compact: bool) -> u32 {
+const fn aztec_total_bits(layers: u32, compact: bool) -> u32 {
     ((if compact { 88 } else { 112 }) + 16 * layers) * layers
 }
 
@@ -2356,6 +2385,31 @@ mod tests {
     }
 
     #[test]
+    fn datamatrix_capacity_limit() {
+        // 3116 digits are 1558 digit-pair codewords: exactly the 144 x 144 symbol.
+        let m = datamatrix(&[b'1'; DM_MAX_CHARS], 0, 0, false, None).unwrap();
+        assert_eq!(m.width, 144);
+        assert_eq!(
+            datamatrix(&[b'1'; DM_MAX_CHARS + 1], 0, 0, false, None),
+            Err(EncodeError::TooLong)
+        );
+        // Huge fields are rejected before unescaping / encoding.
+        assert_eq!(
+            datamatrix(&vec![b'a'; 4 << 20], 0, 0, false, Some('_')),
+            Err(EncodeError::TooLong)
+        );
+        // Within the character limit but over the codeword limit: encoding stops early.
+        assert_eq!(
+            datamatrix(&b"a>* ".repeat(DM_MAX_CHARS / 4), 0, 0, false, None),
+            Err(EncodeError::TooLong)
+        );
+        assert_eq!(datamatrix(&[0x80; 1600], 0, 0, false, None), Err(EncodeError::TooLong));
+        // Escaped data counts after unescaping: 3116 digits written as `_d049`.
+        let esc = b"_d049".repeat(DM_MAX_CHARS);
+        assert_eq!(datamatrix(&esc, 0, 0, false, Some('_')).unwrap().width, 144);
+    }
+
+    #[test]
     fn datamatrix_roundtrip() {
         for data in [
             "Hello",
@@ -2632,6 +2686,16 @@ mod tests {
         assert_eq!(aztec(b"Hello", 300).unwrap().width, 11);
         assert_eq!(aztec(b"", 0), Err(EncodeError::InvalidData));
         assert_eq!(aztec(&[0u8; 5000], 0), Err(EncodeError::TooLong));
+    }
+
+    #[test]
+    fn aztec_rejects_oversized_input_before_encoding() {
+        // 19968 bits in the largest symbol / 2.5 bits per byte at best.
+        assert_eq!(AZTEC_MAX_CHARS, 7987);
+        assert!(aztec(&vec![b'1'; 3000], 0).is_ok());
+        // Rejected up front instead of building the per-byte search table.
+        assert_eq!(aztec(&vec![0u8; 4 << 20], 0), Err(EncodeError::TooLong));
+        assert_eq!(aztec(&b". ".repeat(4000), 1), Err(EncodeError::TooLong));
     }
 
     /// `bits` as 0/1 text, `n` bits per group, for readable expectations.

@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn large_magnification_does_not_overflow() {
         let gf = DrawInstruction::DrawGraphicField {
-            x: 0, y: 0, bytes_per_row: 1, data: vec![0xFF], magnification_x: u32::MAX, magnification_y: u32::MAX,
+            x: 0, y: 0, bytes_per_row: 1, data: vec![0xFF].into(), magnification_x: u32::MAX, magnification_y: u32::MAX,
         };
         crate::record::ops(&[&gf]);
     }

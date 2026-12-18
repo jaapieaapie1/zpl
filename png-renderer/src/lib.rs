@@ -2424,7 +2424,8 @@ mod tests {
             ("^FO0,0^BQN,2,4000000000^FDQA,AB^FS", Some((5, 50))),
             ("^FO0,0^BY60000^BRN,1,60000,1,60000^FD0101234567890^FS", None),
             ("^FO0,0^BY60000^BZN,60000,N^FD12345^FS", Some((5, 90))),
-            ("~DGR:A.GRF,2,1,FFFF^FO0,0^XGR:A.GRF,100000,100000^FS", Some((150, 50))),
+            // The state manager clamps ^XG magnification to 10: 2 rows of 8 dots become 80 x 20.
+            ("~DGR:A.GRF,2,1,FFFF^FO0,0^XGR:A.GRF,100000,100000^FS", Some((70, 15))),
             ("^FO0,0^GB4294967295,4294967295,32000^FS", Some((199, 99))),
         ];
         for (field, ink) in cases {

@@ -101,7 +101,10 @@ fn main() {
 
     let mut state = StateManager::new();
     state.set_dpmm(dpmm);
-    let pages = state.process_pages(commands);
+    let pages = state.try_process_pages(commands).unwrap_or_else(|e| {
+        eprintln!("{}", e);
+        std::process::exit(1);
+    });
     let instruction_count: usize = pages.iter().map(|p| p.instructions.len()).sum();
     timings.mark("state");
 

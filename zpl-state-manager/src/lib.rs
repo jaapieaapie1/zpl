@@ -496,10 +496,10 @@ pub struct StateManager {
     field: Field,
 
     /// ^DF formats and ~DG / ~DY graphics, keyed by `stored_name`. They outlive formats.
-    formats: HashMap<String, Vec<Command>>,
+    formats: HashMap<String, StoredFormat>,
     graphics: HashMap<String, (u32, Arc<Vec<u8>>)>,
     /// ^DF in progress: commands are stored until ^XZ.
-    recording: Option<(String, Vec<Command>)>,
+    recording: Option<(String, Vec<Stored>)>,
     /// ^XF in this format: the stored format is drawn at ^XZ with these ^FN values.
     recall: Option<String>,
     /// ^FN values of the recalling format, each with the ^SN / ^SF that serializes it.
@@ -533,6 +533,8 @@ pub struct StateManager {
     graphic_bytes: usize,
     /// ^PQ copies made by `process_pages`.
     copies_cost: usize,
+    /// Work of replaying stored formats (^XF): what each replay clones and processes.
+    replay_cost: usize,
     /// `out_cost` at the last page break, for the cost of a page's ^PQ copies.
     page_start_cost: usize,
     /// Set when the budget ran out; nothing more is processed.
@@ -544,6 +546,71 @@ pub struct StateManager {
     /// Where each label ends, recorded only by [`StateManager::process_pages`].
     page_log: Option<PageLog>,
     max_pages: usize,
+}
+
+/// A command of a stored format (^DF). Downloads and ^GF data are kept shared, so a
+/// replay (^XF) re-stores or draws them without copying their payload.
+#[derive(Debug, Clone)]
+enum Stored {
+    Command(Command),
+    Graphic { name: String, bytes_per_row: u32, data: Arc<Vec<u8>> },
+    Font { name: String, data: Arc<Vec<u8>> },
+    GraphicField { bytes_per_row: u32, data: Arc<Vec<u8>> },
+}
+
+impl Stored {
+    fn new(command: Command) -> Self {
+        match command {
+            Command::DownloadGraphic { name, bytes_per_row, data } => {
+                Stored::Graphic { name: stored_name(&name), bytes_per_row, data: Arc::new(data) }
+            }
+            Command::DownloadFont { name, data } => Stored::Font { name: stored_name(&name), data: Arc::new(data) },
+            Command::GraphicField { bytes_per_row, data, .. } => {
+                Stored::GraphicField { bytes_per_row, data: Arc::new(data) }
+            }
+            command => Stored::Command(command),
+        }
+    }
+
+    /// Work of one replay of this command, for the budget: the command and what cloning
+    /// it copies. Shared payloads are not copied.
+    fn replay_cost(&self) -> usize {
+        const SIZE: usize = std::mem::size_of::<Command>();
+        SIZE + match self {
+            Stored::Command(command) => command_heap_bytes(command),
+            Stored::Graphic { name, .. } | Stored::Font { name, .. } => name.len(),
+            Stored::GraphicField { .. } => 0,
+        }
+    }
+}
+
+/// Bytes a clone of `command` copies besides the command itself.
+fn command_heap_bytes(command: &Command) -> usize {
+    match command {
+        Command::FielData { data } => data.len(),
+        Command::Comment { text } => text.len(),
+        Command::SerializationData { start, .. } => start.len(),
+        Command::SerializationField { mask, increment, .. } => mask.len() + increment.len(),
+        Command::DownloadFormat { name }
+        | Command::RecallFormat { name }
+        | Command::RecallGraphic { name, .. }
+        | Command::ImageLoad { name }
+        | Command::ImageSave { name, .. }
+        | Command::FontAlias { name, .. }
+        | Command::FontByName { name, .. } => name.len(),
+        Command::Unknown { name, params, .. } => {
+            name.len() + params.iter().map(|p| p.len() + std::mem::size_of::<String>()).sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+/// A stored format (^DF): its commands, shared so a replay does not copy the list, and
+/// the work of one replay ([`Stored::replay_cost`] summed).
+#[derive(Debug, Clone)]
+struct StoredFormat {
+    commands: Arc<[Stored]>,
+    replay_cost: usize,
 }
 
 /// ^FN data a format supplies to the format it recalls (^XF), with the ^SN / ^SF that
@@ -730,6 +797,7 @@ impl StateManager {
             images_cost: 0,
             graphic_bytes: 0,
             copies_cost: 0,
+            replay_cost: 0,
             page_start_cost: 0,
             limit_exceeded: None,
 
@@ -793,7 +861,7 @@ impl StateManager {
     /// Layout budget used so far (approximate bytes): for sharing one budget between
     /// several state managers via [`StateManager::set_max_output_bytes`].
     pub fn output_bytes(&self) -> usize {
-        self.out_cost + self.images_cost + self.graphic_bytes + self.copies_cost
+        self.out_cost + self.images_cost + self.graphic_bytes + self.copies_cost + self.replay_cost
     }
 
     /// Set once the output outgrew the layout budget: what was returned is cut short.
@@ -939,8 +1007,8 @@ impl StateManager {
             return;
         }
         if let Some((_, stored)) = &mut self.recording {
-            if command != Command::EndFormat {
-                stored.push(command);
+            if !matches!(command, Command::EndFormat) {
+                stored.push(Stored::new(command));
                 return;
             }
         }
@@ -1559,15 +1627,22 @@ impl StateManager {
 
     fn end_format(&mut self, out: &mut Vec<DrawInstruction>) {
         if let Some((name, commands)) = self.recording.take() {
-            self.formats.insert(name, commands);
+            let replay_cost = commands.iter().map(Stored::replay_cost).sum();
+            self.formats.insert(name, StoredFormat { commands: commands.into(), replay_cost });
             return;
         }
         if let Some(name) = self.recall.take() {
-            if let Some(commands) = self.formats.get(&name).cloned() {
+            if let Some(format) = self.formats.get(&name).cloned() {
+                // Every replay is charged its work, so many replays of a large format run
+                // out of budget instead of time.
+                if !self.charge(format.replay_cost) {
+                    return;
+                }
+                self.replay_cost += format.replay_cost;
                 self.replay_values = Some(std::mem::take(&mut self.field_values));
                 self.field = Field::default();
-                for command in commands {
-                    self.process_command(command, out);
+                for stored in format.commands.iter() {
+                    self.replay_stored(stored, out);
                 }
                 self.replay_values = None;
             }
@@ -1590,6 +1665,37 @@ impl StateManager {
             };
             self.images_cost += cost;
             self.images.insert(name, (image, cost));
+        }
+    }
+
+    /// Processes a command of a replayed format; shared payloads stay shared.
+    fn replay_stored(&mut self, stored: &Stored, out: &mut Vec<DrawInstruction>) {
+        if self.limit_exceeded.is_some() {
+            return;
+        }
+        if let Stored::Command(command) = stored {
+            return self.process_command(command.clone(), out);
+        }
+        // A ^DF recorded while replaying stores these as they are.
+        if let Some((_, recording)) = &mut self.recording {
+            recording.push(stored.clone());
+            return;
+        }
+        match stored {
+            Stored::Graphic { name, bytes_per_row, data } => {
+                self.graphics.insert(name.clone(), (*bytes_per_row, Arc::clone(data)));
+            }
+            Stored::Font { name, data } => {
+                self.fonts.insert(name.clone(), Arc::clone(data));
+            }
+            Stored::GraphicField { bytes_per_row, data } => {
+                // As a fresh ^GF: charged per replay, but its data is shared.
+                if self.charge(data.len()) {
+                    self.graphic_bytes += data.len();
+                    self.emit_graphic(out, *bytes_per_row, Arc::clone(data), 1, 1);
+                }
+            }
+            Stored::Command(_) => {}
         }
     }
 
@@ -1777,6 +1883,58 @@ mod tests {
         state.set_max_output_bytes(64 << 10);
         let result = state.try_process_pages(Parser::new(&zpl).parse().unwrap());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn replayed_downloads_share_their_data() {
+        // ~DG / ~DU / ^GF stored in a ^DF are not copied on every ^XF.
+        let mut zpl = String::from(
+            "^XA^DFR:T.ZPL^FS~DGR:BIG.GRF,2,1,FF00~DUR:F.TTF,2,ABCD^FO0,0^GFA,2,2,1,F0F0^FS\
+             ^FO5,5^XGR:BIG.GRF^FS^CWQ,R:F.TTF^FO1,1^AQN,20^FDx^FS^XZ",
+        );
+        zpl.push_str(&"^XA^XFR:T.ZPL^FS^XZ".repeat(2));
+        let ins = run(&zpl);
+        let graphics: Vec<_> = ins
+            .iter()
+            .filter_map(|i| match i {
+                DrawInstruction::DrawGraphicField { data, .. } => Some(data.clone()),
+                _ => None,
+            })
+            .collect();
+        let fonts: Vec<_> = ins
+            .iter()
+            .filter_map(|i| match i {
+                DrawInstruction::DrawText { custom_font, .. } => custom_font.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(graphics.len(), 4);
+        assert_eq!(*graphics[1], [0xFF, 0x00]);
+        assert!(Arc::ptr_eq(&graphics[0], &graphics[2]), "^GF data copied per replay");
+        assert!(Arc::ptr_eq(&graphics[1], &graphics[3]), "~DG data copied per replay");
+        assert_eq!(fonts.len(), 2);
+        assert_eq!(*fonts[0], [0xAB, 0xCD]);
+        assert!(Arc::ptr_eq(&fonts[0], &fonts[1]), "~DU data copied per replay");
+    }
+
+    #[test]
+    fn heavy_format_replays_are_bounded() {
+        // A large ~DG stored in a ^DF, replayed many times: each replay is O(commands), not
+        // O(graphic), so this is fast and fits the default budget.
+        let mut zpl = format!("^XA^DFR:T.ZPL^FS~DGR:BIG.GRF,4000000,1000,{}^FO0,0^FDx^FS^XZ", ",".repeat(4000));
+        zpl.push_str(&"^XA^XFR:T.ZPL^FS^XZ".repeat(500));
+        let start = std::time::Instant::now();
+        let pages = StateManager::new().try_process_pages(Parser::new(&zpl).parse().unwrap()).unwrap();
+        assert_eq!(pages.len(), 500);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+        // Replays of a format that draws nothing still cost their work: N replays of M
+        // commands run out of budget instead of time.
+        let mut zpl = format!("^XA^DFR:T.ZPL^FS{}^XZ", "^FO1,1".repeat(1000));
+        zpl.push_str(&"^XA^XFR:T.ZPL^FS^XZ".repeat(1000));
+        let mut state = StateManager::new();
+        state.set_max_output_bytes(1 << 20);
+        let result = state.try_process_pages(Parser::new(&zpl).parse().unwrap());
+        assert_eq!(result, Err(LimitExceeded { limit: 1 << 20 }));
     }
 
     #[test]

@@ -3,7 +3,8 @@
 //! random one of the same kind: a digit by a digit, an uppercase letter by an uppercase
 //! letter, a letter of another script by a letter near it in the same script. Length,
 //! spaces and punctuation stay, so the label lays out as before and its barcodes still
-//! encode, but it no longer says anything. Commands and their parameters stay as they are,
+//! encode, but it no longer says anything. Commands and their parameters stay as they are
+//! (a made-up command, such as a stray `~` in a comment, is text and scrambled as well),
 //! and so do graphics (^GF, ~DG, ~DY, ~DU, ~DT): an image cannot be scrambled, so
 //! [`Anonymized::graphics`] counts them for the reporter to check.
 //!
@@ -49,6 +50,14 @@ pub fn anonymize(zpl: &str, key: &[u8; 32]) -> Anonymized {
             }
             Token::Unknown { content, .. } => {
                 out.replace(content, Field::default().scramble(content, &words));
+                scrambled += 1;
+            }
+            Token::Command { prefix, name, span, .. } if !known_command(prefix, name) => {
+                // Not a ZPL command: most likely a stray `^` or `~` in text (a `~` ends a
+                // ^FX comment), so its name and parameters are text too.
+                let prefix_len = zpl[span.start..].chars().next().map_or(1, char::len_utf8);
+                let text = &zpl[span.start + prefix_len..span.end];
+                out.replace(text, unknown_command_text(prefix, text, &words));
                 scrambled += 1;
             }
             Token::Command { prefix, name, params, .. } => {
@@ -99,6 +108,110 @@ pub fn anonymize(zpl: &str, key: &[u8; 32]) -> Anonymized {
         }
     }
     Anonymized { zpl: out.finish(), scrambled, graphics }
+}
+
+/// Whether `name` (as the tokenizer reads it) is a ZPL II command, in any case. Generous:
+/// a command missing here gets its parameters scrambled, so obsolete and printer specific
+/// commands are listed too.
+fn known_command(prefix: CommandPrefix, name: &str) -> bool {
+    let b = name.as_bytes();
+    let (first, second) = match *b {
+        [a] => (a.to_ascii_uppercase(), 0),
+        [a, b] => (a.to_ascii_uppercase(), b.to_ascii_uppercase()),
+        _ => return false,
+    };
+    match prefix {
+        CommandPrefix::Caret => match first {
+            b'A' => second == 0 || second == b'@',
+            b'B' => matches!(second, b'0'..=b'9' | b'A'..=b'Z'),
+            b'C' => matches!(second, b'C' | b'D' | b'F' | b'I' | b'M' | b'N' | b'O' | b'P' | b'T' | b'V' | b'W'),
+            b'D' => matches!(second, b'F' | b'G' | b'N' | b'U' | b'Y'),
+            b'E' => matches!(second, b'F' | b'G'),
+            b'F' => matches!(
+                second,
+                b'A' | b'B' | b'C' | b'D' | b'E' | b'H' | b'L' | b'M' | b'N' | b'O' | b'P' | b'R' | b'S' | b'T' | b'V' | b'W' | b'X'
+            ),
+            b'G' => matches!(second, b'B' | b'C' | b'D' | b'E' | b'F' | b'S'),
+            b'H' => matches!(second, b'F' | b'G' | b'H' | b'L' | b'R' | b'T' | b'V' | b'W' | b'Y' | b'Z'),
+            b'I' => matches!(second, b'D' | b'L' | b'M' | b'S'),
+            b'J' => matches!(second, b'A' | b'B' | b'C' | b'D' | b'H' | b'I' | b'J' | b'M' | b'S' | b'T' | b'U' | b'W' | b'Z'),
+            b'K' => matches!(second, b'C' | b'D' | b'L' | b'N' | b'P' | b'V'),
+            b'L' => matches!(second, b'F' | b'H' | b'L' | b'R' | b'S' | b'T'),
+            b'M' => matches!(
+                second,
+                b'A' | b'C' | b'D' | b'F' | b'I' | b'L' | b'M' | b'N' | b'O' | b'P' | b'T' | b'U' | b'W'
+            ),
+            b'N' => matches!(second, b'B' | b'C' | b'D' | b'I' | b'N' | b'P' | b'S' | b'T' | b'W'),
+            b'P' => matches!(
+                second,
+                b'A' | b'F' | b'H' | b'M' | b'N' | b'O' | b'P' | b'Q' | b'R' | b'S' | b'W'
+            ),
+            b'R' => matches!(
+                second,
+                b'A' | b'B' | b'E' | b'F' | b'I' | b'L' | b'M' | b'N' | b'Q' | b'R' | b'S' | b'T' | b'U' | b'V' | b'W' | b'Z'
+            ),
+            b'S' => matches!(
+                second,
+                b'C' | b'E' | b'F' | b'I' | b'L' | b'N' | b'O' | b'P' | b'Q' | b'R' | b'S' | b'T' | b'X' | b'Z'
+            ),
+            b'T' => matches!(second, b'B' | b'O'),
+            b'W' => matches!(
+                second,
+                b'A' | b'D' | b'E' | b'F' | b'I' | b'L' | b'N' | b'P' | b'R' | b'S' | b'T' | b'V' | b'X'
+            ),
+            b'X' => matches!(second, b'A' | b'B' | b'F' | b'G' | b'S' | b'Z'),
+            b'Z' => second == b'Z',
+            _ => false,
+        },
+        CommandPrefix::Tilde => match first {
+            b'C' => matches!(second, b'C' | b'D' | b'T'),
+            b'D' => matches!(second, b'B' | b'E' | b'G' | b'N' | b'S' | b'T' | b'U' | b'Y'),
+            b'E' => matches!(second, b'G'),
+            b'H' => matches!(
+                second,
+                b'B' | b'D' | b'I' | b'L' | b'M' | b'Q' | b'R' | b'S' | b'U'
+            ),
+            b'J' => matches!(
+                second,
+                b'A' | b'B' | b'C' | b'D' | b'E' | b'F' | b'G' | b'I' | b'L' | b'N' | b'O' | b'P' | b'Q' | b'R' | b'S' | b'X'
+            ),
+            b'K' => matches!(second, b'B' | b'P'),
+            b'N' => matches!(second, b'C' | b'R' | b'T'),
+            b'P' => matches!(second, b'L' | b'M' | b'P' | b'R' | b'S'),
+            b'R' => matches!(second, b'O' | b'V'),
+            b'S' => matches!(second, b'D' | b'L'),
+            b'T' => matches!(second, b'A'),
+            b'W' => matches!(second, b'C' | b'L' | b'Q' | b'R'),
+            _ => false,
+        },
+    }
+}
+
+/// `text`, the name and parameters of an unknown command, scrambled like other text. Should
+/// the new name be a command (the tokenizer reads it as [`command_name`] does), its first
+/// letter becomes a Q, which no ZPL command starts with.
+fn unknown_command_text(prefix: CommandPrefix, text: &str, words: &Words) -> String {
+    let mut scrambled = Field::default().scramble(text, words);
+    if known_command(prefix, command_name(&scrambled))
+        && let Some(c) = scrambled.chars().next()
+    {
+        scrambled.replace_range(..c.len_utf8(), if c.is_lowercase() { "q" } else { "Q" });
+    }
+    scrambled
+}
+
+/// The command name at the start of `text`, read as the tokenizer reads it: one character,
+/// just `A` if it is an A, else up to two ASCII letters, or B and a digit.
+fn command_name(text: &str) -> &str {
+    let Some(first) = text.chars().next() else { return text };
+    let mut end = first.len_utf8();
+    if !first.eq_ignore_ascii_case(&'A') {
+        let next = text.as_bytes().get(end).copied();
+        if next.is_some_and(|b| b.is_ascii_alphabetic()) || first.eq_ignore_ascii_case(&'B') && next.is_some_and(|b| b.is_ascii_digit()) {
+            end += 1;
+        }
+    }
+    &text[..end]
 }
 
 /// The anonymized ZPL: the source, with slices of it replaced in order.
@@ -465,7 +578,7 @@ mod tests {
         let out = run("^XA^CI28^FDИван Ελένη^FS^XZ");
         let f = fields(&out)[0];
         assert!(f.chars().take(4).all(|c| ('\u{400}'..'\u{480}').contains(&c)), "{f}");
-        assert!(f.chars().nth(0).unwrap().is_uppercase() && f.chars().nth(1).unwrap().is_lowercase());
+        assert!(f.chars().next().unwrap().is_uppercase() && f.chars().nth(1).unwrap().is_lowercase());
         assert!(!f.contains("Иван"));
     }
 
@@ -480,6 +593,44 @@ mod tests {
         assert_eq!(run("^XA^FD^FS^FD"), "^XA^FD^FS^FD");
         assert_eq!(run(""), "");
         assert_eq!(run("^XA^BQN^FDQA^FS^BQ^FDD0^FS^FH^FD_4^FS^XZ").len(), "^XA^BQN^FDQA^FS^BQ^FDD0^FS^FH^FD_4^FS^XZ".len());
+    }
+
+    #[test]
+    fn stray_prefixes_in_text_do_not_keep_it() {
+        // A `~` ends a ^FX comment and a `^` ends field data: what follows reads as a
+        // command, but is text.
+        let zpl = "^XA^FXCall Jan~Smith at 0612345678^FS^FO1,1^FDMail ^Kees now^FS^XZ";
+        let out = run(zpl);
+        assert!(!out.contains("Smith") && !out.contains("mith") && !out.contains("Kees") && !out.contains("ees"), "{out}");
+        assert!(!out.contains("0612345678") && !out.contains("Jan"), "{out}");
+        assert_eq!(out.replace(|c: char| c.is_alphanumeric(), "x"), zpl.replace(|c: char| c.is_alphanumeric(), "x"));
+        assert!(out.starts_with("^XA^FX") && out.contains("^FS^FO1,1^FD") && out.ends_with("^FS^XZ"), "{out}");
+        // The scrambled names are no commands either.
+        for token in Tokenizer::new(&out) {
+            if let Token::Command { prefix, name, .. } = token {
+                assert!(["FX", "FO", "FD"].contains(&name) || !known_command(prefix, name), "{name} in {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn scrambled_unknown_command_never_becomes_a_command() {
+        // Whatever the key, a made-up name stays made up (single `A` names change length).
+        for k in 0..64u8 {
+            for zpl in ["^XA^FXa~Ab cd~Xy 12^FS^XZ", "^XA^FDx^Ky^FS^XZ", "~Qq ~Ve"] {
+                let out = anonymize(zpl, &[k; 32]).zpl;
+                let commands = |s: &str| {
+                    Tokenizer::new(s).filter_map(|t| if let Token::Command { prefix, name, .. } = t { Some(known_command(prefix, name)) } else { None }).collect::<Vec<_>>()
+                };
+                assert_eq!(commands(&out).iter().filter(|&&k| k).count(), commands(zpl).iter().filter(|&&k| k).count(), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn known_commands_keep_their_parameters() {
+        let zpl = "^XA^PW800^LL1200^MMT^PON^CI28^LH0,0^FO10,10^GB100,50,3^FS~SD15~JSN^XZ";
+        assert_eq!(run(zpl), zpl);
     }
 
     #[test]

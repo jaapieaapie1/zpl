@@ -151,6 +151,27 @@ impl CallerTable {
     }
 }
 
+/// Units just added to a caller's slots, not yet part of a [`BodyReservation`]: dropping
+/// it takes them off again, so a cancelled wait cannot leak them.
+struct CallerHold<'a> {
+    callers: &'a CallerTable,
+    slots: [u16; 2],
+    units: u32,
+}
+
+impl CallerHold<'_> {
+    /// The units now belong to the reservation.
+    fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for CallerHold<'_> {
+    fn drop(&mut self) {
+        self.callers.sub(self.slots, self.units);
+    }
+}
+
 /// Leave to render; dropping it frees the slot and the memory.
 pub struct Ticket {
     _slot: OwnedSemaphorePermit,
@@ -219,6 +240,12 @@ impl Admission {
         self.bodies.available_permits()
     }
 
+    /// Body units counted against callers, over all caller slots (for tests).
+    #[cfg(test)]
+    pub(crate) fn caller_units_held(&self) -> u64 {
+        self.callers.slots.iter().map(|s| u64::from(s.load(Ordering::Relaxed))).sum()
+    }
+
     /// Whether a new request would be turned away now; checked before reading its body.
     pub fn check(&self) -> Result<(), Shed> {
         if self.slots.available_permits() == 0 && self.waiting.load(Ordering::Relaxed) >= self.max_queue {
@@ -278,28 +305,37 @@ impl Admission {
             return Ok(());
         }
         let more = needed - reservation.units;
-        // The caller's share first: two atomic adds, undone if it is over.
-        if let Some((callers, slots)) = &reservation.caller {
-            let others = callers.add(*slots, more).saturating_sub(reservation.units);
-            if others > 0 && others + needed > self.caller_units {
-                callers.sub(*slots, more);
-                self.note(Shed::CallerBudget);
-                return Err(Shed::CallerBudget);
+        // The caller's share first: two atomic adds, undone if it is over. From here until
+        // the units are in `reservation`, `hold` owns them: every way out (shed, timeout,
+        // or this future dropped mid-wait by a deadline or a hung-up client) gives them back.
+        let hold = match &reservation.caller {
+            Some((callers, slots)) => {
+                let others = callers.add(*slots, more).saturating_sub(reservation.units);
+                let hold = CallerHold { callers, slots: *slots, units: more };
+                if others > 0 && others + needed > self.caller_units {
+                    drop(hold);
+                    self.note(Shed::CallerBudget);
+                    return Err(Shed::CallerBudget);
+                }
+                Some(hold)
             }
-        }
+            None => None,
+        };
         let permit = match self.bodies.clone().try_acquire_many_owned(more) {
             Ok(permit) => permit,
             Err(_) => match tokio::time::timeout(self.max_wait, self.bodies.clone().acquire_many_owned(more)).await {
                 Ok(permit) => permit.expect("never closed"),
                 Err(_) => {
-                    if let Some((callers, slots)) = &reservation.caller {
-                        callers.sub(*slots, more);
-                    }
+                    drop(hold);
                     self.note(Shed::WaitedTooLong);
                     return Err(Shed::WaitedTooLong);
                 }
             },
         };
+        // No await from here on: the units pass to `reservation`, which gives them back.
+        if let Some(hold) = hold {
+            hold.keep();
+        }
         match &mut reservation.permit {
             Some(held) => held.merge(permit),
             None => reservation.permit = Some(permit),
@@ -524,6 +560,34 @@ mod tests {
         drop(only);
         assert_eq!(admission.bodies.available_permits(), 16);
         assert!(admission.callers.slots.iter().all(|s| s.load(Ordering::Relaxed) == 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_body_wait_gives_the_caller_share_back() {
+        let admission = Admission::with_body_budget(4, 4, Duration::from_secs(5), 16 * BODY_UNIT_BYTES);
+        let zero = |a: &Admission| a.callers.slots.iter().all(|s| s.load(Ordering::Relaxed) == 0);
+        // Someone else holds most of the budget, so the caller's body has to wait for it.
+        let mut others = BodyReservation::default();
+        admission.reserve_body(&mut others, 14 * BODY_UNIT_BYTES).await.unwrap();
+        let caller = BodyOwner::Key(uuid::Uuid::from_u128(7));
+        let mut reservation = admission.body_reservation(Some(&caller));
+        admission.reserve_body(&mut reservation, BODY_UNIT_BYTES).await.unwrap();
+        // The wait is cut short (a read deadline, a dropped connection): nothing may stay
+        // counted against the caller beyond what the reservation holds.
+        for _ in 0..100 {
+            let wait = admission.reserve_body(&mut reservation, 4 * BODY_UNIT_BYTES);
+            assert!(tokio::time::timeout(Duration::from_millis(10), wait).await.is_err(), "still waiting");
+        }
+        assert_eq!(reservation.units, 1);
+        drop(reservation);
+        assert!(zero(&admission), "dropped waits leaked caller units");
+        // The caller is not locked out: its next body goes through once there is room.
+        drop(others);
+        let mut next = admission.body_reservation(Some(&caller));
+        admission.reserve_body(&mut next, 16 * BODY_UNIT_BYTES).await.unwrap();
+        drop(next);
+        assert!(zero(&admission));
+        assert_eq!(admission.bodies.available_permits(), 16);
     }
 
     #[tokio::test]

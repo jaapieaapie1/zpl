@@ -13,7 +13,10 @@
 //!   Each file starts from a fresh printer (no ^PW, ^LH, ~DG graphics or ^DF formats carry
 //!   over) and their pages follow in upload order, so `page`, `X-Page-Count` and the page
 //!   cap count across all files. `X-File-Page-Counts` gives each file's pages (`2, 1`).
-//!   A parse error names the file; the whole request is capped at 100 MiB.
+//!   A parse error names the file; the whole request is capped at 100 MiB and
+//!   [`MAX_FILES`] files (413 past either). Graphics and fonts of all files together decode
+//!   to at most the parser's budget ([`zpl_parser::DEFAULT_MAX_DECODED_BYTES`]), as one
+//!   label would.
 //! - Request bodies, raw or multipart, may be compressed with `Content-Encoding: gzip` (or
 //!   `deflate`, zlib-wrapped as HTTP has it):
 //!   `gzip -c label.zpl | curl --data-binary @- -H 'Content-Encoding: gzip' 'https://…/render?format=pdf'`.
@@ -82,6 +85,9 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::{RequestBodyTimeoutLayer, TimeoutLayer};
 use zpl_parser::Parser;
 use zpl_state_manager::{StateManager, DEFAULT_DPMM, DPMM_VALUES, MAX_OUTPUT_BYTES, MAX_PAGES};
+
+/// Most ZPL files one form may carry; more is answered 413.
+pub const MAX_FILES: usize = 1000;
 
 /// Largest accepted ZPL body, after decompression. A label that is one big ~DG bitmap is
 /// ~40-90 KB, so this fits a batch of about a thousand of them.
@@ -243,13 +249,22 @@ fn render_documents(
         last = now;
     };
 
-    // Parse everything first, so a bad file is reported before any layout work.
+    // Parse everything first, so a bad file is reported before any layout work. All files
+    // share one decode budget, like the layout budget below: the parsed files are all held
+    // at once, so a budget per file would let many small files decode to gigabytes.
     let mut parsed = Vec::with_capacity(documents.len());
+    let mut decoded = 0;
     for &(name, zpl) in documents {
-        let commands = Parser::with_dpmm(zpl, dpmm).parse().map_err(|e| RenderError::Parse {
+        let parse_error = |e: zpl_parser::error::ParseError| RenderError::Parse {
             file: name.map(str::to_owned),
             message: format!("{e:?}"),
-        })?;
+        };
+        let mut parser = Parser::with_dpmm(zpl, dpmm).decoded_bytes_used(decoded);
+        let mut commands = Vec::new();
+        while let Some(command) = parser.parse_next().map_err(parse_error)? {
+            commands.push(command);
+        }
+        decoded = parser.decoded_bytes();
         parsed.push(commands);
     }
     mark("parse");
@@ -400,6 +415,9 @@ async fn read_files(
             None if matches!(field_name, "file" | "files" | "zpl") => format!("{field_name} #{index}"),
             None => continue,
         };
+        if files.len() == MAX_FILES {
+            return Err(ReadError::TooManyFiles);
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = field.chunk().await? {
             held += chunk.len();
@@ -416,6 +434,8 @@ async fn read_files(
 enum ReadError<E> {
     Body(E),
     TooLarge,
+    /// A form with more than [`MAX_FILES`] files.
+    TooManyFiles,
     Shed(Shed),
 }
 
@@ -589,6 +609,9 @@ async fn render(
             Ok(files) => Input::Files(files),
             Err(ReadError::Shed(shed)) => return shed_while_reading(shed),
             Err(ReadError::TooLarge) => return too_large(),
+            Err(ReadError::TooManyFiles) => {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, format!("too many files: at most {MAX_FILES} per request"))
+            }
             Err(ReadError::Body(e)) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return too_large(),
             Err(ReadError::Body(e)) if is_body_timeout(&e) => return body_timed_out(),
             Err(ReadError::Body(e)) if is_decompress_error(&e) => {
@@ -602,7 +625,7 @@ async fn render(
         match read {
             Ok(zpl) => Input::Label(zpl),
             Err(ReadError::Shed(shed)) => return shed_while_reading(shed),
-            Err(ReadError::TooLarge) => return too_large(),
+            Err(ReadError::TooLarge | ReadError::TooManyFiles) => return too_large(),
             Err(ReadError::Body(e)) if is_length_limit(&e) => return too_large(),
             Err(ReadError::Body(e)) if is_body_timeout(&e) => return body_timed_out(),
             Err(ReadError::Body(e)) if is_decompress_error(&e) => {
@@ -1413,6 +1436,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multipart_files_share_one_decode_budget() {
+        // Each file decodes to 64 MB (just within the parser's budget on its own): 32 of
+        // them, 513 KB in all, used to take 2 GB before being turned away. All files now
+        // share one budget, so the second one is refused.
+        let bomb = format!("^XA^FO0,0^GFA,64000000,64000000,4000,{}^FS^XZ", ",".repeat(16_000));
+        let files: Vec<_> = (0..3).map(|i| (format!("{i}.zpl"), bomb.clone())).collect();
+        match render_files(&files[..1], Format::Svg, 1, DEFAULT_DPMM) {
+            Ok(rendered) => assert_eq!(rendered.page_count, 1),
+            Err(e) => panic!("one file is within the budget: {e:?}"),
+        }
+        match render_files(&files, Format::Svg, 1, DEFAULT_DPMM) {
+            Err(RenderError::Parse { file: Some(file), message }) => {
+                assert_eq!(file, "1.zpl");
+                assert!(message.contains("DecodedDataTooLarge"), "{message}");
+            }
+            other => panic!("expected a parse error in 1.zpl, got {:?}", other.map(|r| r.page_count)),
+        }
+        let parts: Vec<(&str, Option<&str>, &[u8])> = files.iter().map(|(n, z)| ("file", Some(n.as_str()), z.as_bytes())).collect();
+        let response = post_form("/render?format=svg", &parts).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&body_bytes(response).await).contains("parse error in 1.zpl"));
+    }
+
+    #[tokio::test]
+    async fn multipart_file_count_is_capped() {
+        let label = b"^XA^FO1,1^GB10,10,10^FS^XZ";
+        let names: Vec<String> = (0..=MAX_FILES).map(|i| format!("{i}.zpl")).collect();
+        let parts: Vec<(&str, Option<&str>, &[u8])> = names.iter().map(|n| ("file", Some(n.as_str()), &label[..])).collect();
+        let response = post_form("/render?format=svg", &parts[..MAX_FILES]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(page_count(&response), MAX_FILES.to_string());
+        let response = post_form("/render?format=svg", &parts).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(String::from_utf8_lossy(&body_bytes(response).await).contains("too many files"));
+    }
+
+    #[tokio::test]
     async fn multipart_rejects_bad_input() {
         let response = post_form("/render", &[("note", None, b"hello")]).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -1586,6 +1646,40 @@ mod tests {
                 task.abort();
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_read_deadline_while_waiting_for_the_budget_gives_the_caller_share_back() {
+        // A body waiting for the global body budget (with a maximum wait past its read
+        // deadline) is cut off by the deadline: the caller's share must come back with it,
+        // or the client would be turned away (429) until restart.
+        let budget = 2 << 20;
+        let admission = Arc::new(Admission::with_body_budget(4, 16, Duration::from_secs(600), budget));
+        let router = router_with_admission(&playground_dir(), None, admission.clone());
+        let mut others = BodyReservation::default();
+        admission.reserve_body(&mut others, budget - admission::BODY_UNIT_BYTES).await.unwrap();
+        let client: std::net::SocketAddr = "198.51.100.10:40000".parse().unwrap();
+        let body = vec![b' '; 4 * admission::BODY_UNIT_BYTES];
+        for multipart in [false, true] {
+            let start = tokio::time::Instant::now();
+            let request = Request::post("/render").extension(ConnectInfo(client));
+            let request = if multipart {
+                request
+                    .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={BOUNDARY}"))
+                    .body(Body::from(form(&[("file", Some("a.zpl"), &body)])))
+            } else {
+                request.header(header::CONTENT_LENGTH, body.len()).body(Body::from(body.clone()))
+            };
+            let response = router.clone().oneshot(request.unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT, "multipart: {multipart}");
+            assert!(start.elapsed() < REQUEST_TIMEOUT);
+            assert_eq!(admission.caller_units_held(), 0, "multipart: {multipart}");
+        }
+        drop(others);
+        // The client is not locked out.
+        let request = Request::post("/render").extension(ConnectInfo(client)).body(Body::from(LABEL)).unwrap();
+        assert_eq!(router.clone().oneshot(request).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(admission.caller_units_held(), 0);
     }
 
     fn admission_available(admission: &Admission) -> usize {

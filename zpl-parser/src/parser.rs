@@ -473,17 +473,18 @@ impl<'a> Parser<'a> {
 
         let binary_byte_count = self.parse_u32_param(params, 1, "b", span)?;
         let graphic_field_count = self.parse_u32_param(params, 2, "c", span)?;
-        let bytes_per_row = self.parse_u32_param(params, 3, "d", span)?;
+        let bytes_per_row = self.parse_u32_param(params, 3, "d", span)?.min(graphic::MAX_BYTES_PER_ROW);
 
         let data = if params.len() >= 5 {
             let raw = graphic::data_param(params, 4);
+            let limit = graphic::bitmap_limit(bytes_per_row as usize, graphic_field_count as usize);
 
             // Check for Z64 compression format (:Z64:data:checksum)
             if raw.starts_with(":Z64:") || raw.starts_with(":B64:") {
-                self.decode_z64_data(&graphic::without_whitespace(&raw))?
+                self.decode_z64_data(&graphic::without_whitespace(&raw), limit)?
             } else {
                 match compression {
-                    CompressionType::Ascii => self.decode_hex_data(&raw, bytes_per_row, graphic_field_count),
+                    CompressionType::Ascii => self.decode_hex_data(&raw, bytes_per_row, limit),
                     // One character per byte (the tokenizer took exactly `b` of them).
                     CompressionType::Binary => raw.chars().map(|c| c as u32 as u8).collect(),
                     CompressionType::CompressedBinary => raw.as_bytes().to_vec(),
@@ -502,13 +503,15 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Decodes ASCII hex graphic data (see [`graphic`]); `size_hint` is the declared total
-    /// byte count, used only to size the output.
-    fn decode_hex_data(&self, hex_str: &str, bytes_per_row: u32, size_hint: u32) -> Vec<u8> {
-        graphic::decode_ascii_hex(hex_str.as_bytes(), bytes_per_row as usize, size_hint as usize)
+    /// Decodes ASCII hex graphic data (see [`graphic`]) up to `limit` bytes
+    /// ([`graphic::bitmap_limit`]).
+    fn decode_hex_data(&self, hex_str: &str, bytes_per_row: u32, limit: usize) -> Vec<u8> {
+        graphic::decode_ascii_hex(hex_str.as_bytes(), bytes_per_row as usize, limit)
     }
 
-    fn decode_z64_data(&self, data: &str) -> Result<Vec<u8>, ParseError> {
+    /// Decodes `:Z64:` / `:B64:` data, keeping at most `limit` bytes: zlib inflates up to
+    /// ~1000x, so the decoder stops there rather than inflating everything.
+    fn decode_z64_data(&self, data: &str, limit: usize) -> Result<Vec<u8>, ParseError> {
         use base64::{Engine as _, engine::general_purpose};
 
         // Format is :Z64:base64data:checksum or :B64:base64data:checksum
@@ -540,20 +543,24 @@ impl<'a> Parser<'a> {
 
         // Decompress if Z64 (compressed), otherwise return as-is if B64 (uncompressed)
         if is_compressed {
-            self.decompress_lz77(&compressed_bytes)
+            self.decompress_lz77(&compressed_bytes, limit)
         } else {
-            Ok(compressed_bytes)
+            let mut bytes = compressed_bytes;
+            bytes.truncate(limit);
+            Ok(bytes)
         }
     }
 
-    fn decompress_lz77(&self, compressed: &[u8]) -> Result<Vec<u8>, ParseError> {
+    fn decompress_lz77(&self, compressed: &[u8], limit: usize) -> Result<Vec<u8>, ParseError> {
         use flate2::read::ZlibDecoder;
         use std::io::Read;
 
-        let mut decoder = ZlibDecoder::new(compressed);
-        let mut decompressed = Vec::new();
+        let decoder = ZlibDecoder::new(compressed);
+        // Bitmaps typically deflate 3-8x: reserve the declared size when that is plausible.
+        let mut decompressed = Vec::with_capacity(limit.min(compressed.len().saturating_mul(8)));
 
         decoder
+            .take(limit as u64)
             .read_to_end(&mut decompressed)
             .map_err(|e| ParseError::InvalidZ64Data {
                 message: format!("ZLIB decompression error: {}", e),

@@ -100,17 +100,38 @@ impl Nibbles {
     }
 }
 
-/// Decodes ASCII hex graphic data with `bytes_per_row` bytes per row (0: no row commands).
-/// `size_hint` is the declared byte count; a trailing odd nibble is dropped.
-pub(super) fn decode_ascii_hex(data: &[u8], bytes_per_row: usize, size_hint: usize) -> Vec<u8> {
-    let row_len = bytes_per_row * 2;
+/// Widest row that can reach the page: ^PW is at most 32000 dots.
+pub(super) const MAX_ROW_BYTES: usize = 32_000 / 8;
+/// Rows that can reach the page: ^LL is at most 32000 dots (plus ^LT/^LS slack).
+pub(super) const MAX_ROWS: usize = 32_768;
+/// ^GF / ~DG / ~DY bytes per row: 1-99999 documented, larger values go to the nearest limit.
+pub(super) const MAX_BYTES_PER_ROW: u32 = 99_999;
+
+/// Most bytes a bitmap with `bytes_per_row` (0: unknown) and a `declared` total byte count
+/// (0: none) is decoded to: the declared count, and never more than covers a full page.
+/// Data past that is never visible, and ZPL's row compression would otherwise let a few
+/// bytes of input ask for gigabytes.
+pub(super) fn bitmap_limit(bytes_per_row: usize, declared: usize) -> usize {
+    let row = if bytes_per_row == 0 { MAX_ROW_BYTES } else { bytes_per_row.min(MAX_ROW_BYTES) };
+    let page = row * MAX_ROWS;
+    if declared == 0 { page } else { declared.min(page) }
+}
+
+/// Decodes ASCII hex graphic data with `bytes_per_row` bytes per row (0: no row commands),
+/// stopping after `limit` bytes; a trailing odd nibble is dropped.
+pub(super) fn decode_ascii_hex(data: &[u8], bytes_per_row: usize, limit: usize) -> Vec<u8> {
+    let row_len = bytes_per_row.saturating_mul(2);
+    let limit_nibbles = limit.saturating_mul(2);
     // At most one row (`,` `!` `:`) or 400 nibbles per input byte: never reserve more than
     // the data could expand to, whatever the label declares.
     let bound = data.len().saturating_mul(bytes_per_row.max(200));
-    let mut out = Nibbles { bytes: Vec::with_capacity(size_hint.min(bound)), half: false };
+    let mut out = Nibbles { bytes: Vec::with_capacity(limit.min(bound)), half: false };
     let mut repeat: usize = 0;
     let mut i = 0;
 
+    // Plain digit pairs add a byte per two input bytes, so only runs and row commands can
+    // outgrow `limit` quickly: they are the only ones checked (and the result is cut to
+    // `limit` at the end).
     while i < data.len() {
         let class = CLASS[data[i] as usize];
         i += 1;
@@ -126,7 +147,11 @@ pub(super) fn decode_ascii_hex(data: &[u8], bytes_per_row: usize, size_hint: usi
                 i += 1;
                 continue;
             }
-            out.push_run(class as u8, repeat.max(1));
+            let room = limit_nibbles.saturating_sub(out.len());
+            if room == 0 {
+                break;
+            }
+            out.push_run(class as u8, repeat.clamp(1, room));
             repeat = 0;
             continue;
         }
@@ -134,27 +159,40 @@ pub(super) fn decode_ascii_hex(data: &[u8], bytes_per_row: usize, size_hint: usi
             SKIP => {}
             ROW_ZEROS | ROW_ONES if row_len > 0 => {
                 let start = out.len() / row_len * row_len;
-                out.fill_to(start + row_len, if class == ROW_ZEROS { 0x0 } else { 0xF });
+                let end = start.saturating_add(row_len).min(limit_nibbles);
+                if end <= out.len() {
+                    break;
+                }
+                out.fill_to(end, if class == ROW_ZEROS { 0x0 } else { 0xF });
                 repeat = 0;
             }
             ROW_REPEAT if row_len > 0 => {
                 let len = out.len();
+                if len >= limit_nibbles {
+                    break;
+                }
                 let mut start = len / row_len * row_len;
                 if len > start {
-                    out.fill_to(start + row_len, 0);
-                    start += row_len;
+                    let end = start.saturating_add(row_len);
+                    if end >= limit_nibbles {
+                        out.fill_to(limit_nibbles, 0);
+                        break;
+                    }
+                    out.fill_to(end, 0);
+                    start = end;
                 }
                 // Rows are whole bytes, so the previous row is `bytes_per_row` whole bytes.
                 let start = start / 2;
+                let room = limit - start;
                 if start >= bytes_per_row {
-                    out.bytes.extend_from_within(start - bytes_per_row..start);
+                    out.bytes.extend_from_within(start - bytes_per_row..start - bytes_per_row + bytes_per_row.min(room));
                 } else {
-                    out.bytes.resize(bytes_per_row, 0);
+                    out.bytes.resize(bytes_per_row.min(room), 0);
                 }
                 repeat = 0;
             }
             ROW_ZEROS | ROW_ONES | ROW_REPEAT => {}
-            _ => repeat += (class & !REPEAT) as usize,
+            _ => repeat = repeat.saturating_add((class & !REPEAT) as usize),
         }
     }
 
@@ -162,6 +200,7 @@ pub(super) fn decode_ascii_hex(data: &[u8], bytes_per_row: usize, size_hint: usi
     if out.half {
         bytes.pop();
     }
+    bytes.truncate(limit);
     bytes
 }
 
@@ -217,9 +256,29 @@ mod tests {
 
     fn check(data: &str, bytes_per_row: u32) {
         let expected = reference(data, bytes_per_row);
-        for hint in [0, expected.len(), usize::MAX] {
-            assert_eq!(decode_ascii_hex(data.as_bytes(), bytes_per_row as usize, hint), expected, "{data:?} / {bytes_per_row}");
+        let n = expected.len();
+        for limit in [0, 1, n / 2, n.saturating_sub(1), n, n + 1, usize::MAX] {
+            let want = &expected[..limit.min(n)];
+            assert_eq!(decode_ascii_hex(data.as_bytes(), bytes_per_row as usize, limit), want, "{data:?} / {bytes_per_row} / {limit}");
         }
+    }
+
+    #[test]
+    fn row_commands_stop_at_the_limit() {
+        // ^GFA,1,1,4294967295,,,: each `,` used to add a 4 GB row.
+        let huge = u32::MAX as usize;
+        let limit = bitmap_limit(huge, 1);
+        assert_eq!(limit, 1);
+        assert_eq!(decode_ascii_hex(b",,,", huge, limit), [0]);
+        assert_eq!(decode_ascii_hex(b"!!!:::", huge, 3), [0xFF; 3]);
+        assert_eq!(decode_ascii_hex(b"F:::", huge, 2), [0xF0, 0]);
+        assert_eq!(decode_ascii_hex(b"zzzzzzzzF", 0, 4), [0xFF; 4]);
+        // No declared count: one page at most.
+        let page = bitmap_limit(huge, 0);
+        assert_eq!(page, MAX_ROW_BYTES * MAX_ROWS);
+        assert_eq!(bitmap_limit(10, 0), 10 * MAX_ROWS);
+        assert_eq!(bitmap_limit(10, 99), 99);
+        assert_eq!(decode_ascii_hex(&[b':'; 40_000], 1, bitmap_limit(1, 0)).len(), MAX_ROWS);
     }
 
     /// xorshift64*: deterministic and dependency free.

@@ -4,6 +4,8 @@
 //! y down) to PDF points, so the layout's dot coordinates are written unchanged. Glyphs are
 //! drawn with a text matrix whose negative `d` flips them upright in that y-down space.
 
+use std::collections::HashMap;
+
 use pdf_writer::types::{LineJoinStyle, TextRenderingMode};
 use pdf_writer::{Buf, Content, Name, Str};
 use ttf_parser::GlyphId;
@@ -21,6 +23,9 @@ pub(crate) struct PdfSurface {
     pub fonts: UsedFonts,
     /// ^GF bitmaps; each becomes an /ImageMask XObject named `Im{index}`.
     pub images: Vec<ImageMask>,
+    /// (width, hash of data) -> index of the first image in `images` with that key, so a
+    /// repeated bitmap is found without comparing it against every stored one.
+    image_index: HashMap<(u32, u64), usize>,
     /// Set when a reverse (^FR) element used the `/GsDiff` difference blend state.
     pub uses_difference: bool,
     /// Font last selected in the open text object.
@@ -41,6 +46,7 @@ impl PdfSurface {
             page_size: (0.0, 0.0),
             fonts: UsedFonts::default(),
             images: Vec::new(),
+            image_index: HashMap::new(),
             uses_difference: false,
             text_font: None,
             text_tc: false,
@@ -48,6 +54,39 @@ impl PdfSurface {
             codes: Vec::with_capacity(64),
         }
     }
+}
+
+impl PdfSurface {
+    /// Index of `mask` in `images`, added if no equal bitmap is stored yet. Equal means same
+    /// width and data (which fixes the height). Bytes are compared only on a hash match; a
+    /// hash collision falls back to the full scan, so the result is that of a linear search.
+    fn image_index_of(&mut self, mask: ImageMask) -> usize {
+        let same = |m: &ImageMask| m.width == mask.width && m.data == mask.data;
+        let key = (mask.width, hash_bytes(&mask.data));
+        let found = match self.image_index.get(&key) {
+            Some(&i) if same(&self.images[i]) => Some(i),
+            Some(_) => self.images.iter().position(same),
+            None => None,
+        };
+        found.unwrap_or_else(|| {
+            let index = self.images.len();
+            self.image_index.entry(key).or_insert(index);
+            self.images.push(mask);
+            index
+        })
+    }
+}
+
+/// FxHash-style hash of `data`, a word at a time: bitmaps can be large and only need to
+/// be told apart, not resist adversarial collisions (those just take the slow path).
+fn hash_bytes(data: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mix = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(K);
+    let (words, rest) = data.as_chunks::<8>();
+    let h = words.iter().fold(mix(0, data.len() as u64), |h, &w| mix(h, u64::from_le_bytes(w)));
+    let mut tail = [0u8; 8];
+    tail[..rest.len()].copy_from_slice(rest);
+    mix(h, u64::from_le_bytes(tail))
 }
 
 impl Surface for PdfSurface {
@@ -207,13 +246,7 @@ impl Surface for PdfSurface {
 
     fn image_mask(&mut self, mask: ImageMask, [x, y, w, h]: [f32; 4], color: Color) {
         // ^PQ copies repeat the same bitmaps; embed each one once.
-        let index = match self.images.iter().position(|m| m.width == mask.width && m.data == mask.data) {
-            Some(index) => index,
-            None => {
-                self.images.push(mask);
-                self.images.len() - 1
-            }
-        };
+        let index = self.image_index_of(mask);
         let name = format!("Im{index}");
 
         // Image space is the unit square with row 0 at the top (y = 1). The page CTM is
@@ -224,5 +257,50 @@ impl Surface for PdfSurface {
             .set_fill_gray(color.gray())
             .x_object(Name(name.as_bytes()))
             .restore_state();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mask(bytes_per_row: u32, data: &[u8]) -> ImageMask {
+        ImageMask::from_rows(bytes_per_row, data).unwrap()
+    }
+
+    #[test]
+    fn image_dedup_matches_a_linear_search() {
+        let mut surface = PdfSurface::new();
+        let mut reference: Vec<ImageMask> = Vec::new();
+        // Repeats, same data at other widths, and sizes around the hash's word size.
+        let masks: Vec<ImageMask> = (0..400u32)
+            .map(|i| {
+                let k = i % 37;
+                let data: Vec<u8> = (0..k % 19 + 1).map(|b| (b as u8).wrapping_mul(k as u8 + 1)).collect();
+                mask(k % 3 + 1, &data)
+            })
+            .collect();
+        for m in masks {
+            let expected = reference.iter().position(|r| r.width == m.width && r.data == m.data).unwrap_or_else(|| {
+                reference.push(m.clone());
+                reference.len() - 1
+            });
+            assert_eq!(surface.image_index_of(m), expected);
+        }
+        assert_eq!(surface.images, reference);
+    }
+
+    #[test]
+    fn image_hash_collisions_still_dedup() {
+        let mut surface = PdfSurface::new();
+        let a = mask(1, &[1, 2]);
+        let b = mask(1, &[3, 4]);
+        assert_eq!(surface.image_index_of(a.clone()), 0);
+        // Force `b` to collide with `a`.
+        surface.image_index.insert((b.width, hash_bytes(&b.data)), 0);
+        assert_eq!(surface.image_index_of(b.clone()), 1);
+        assert_eq!(surface.image_index_of(b), 1);
+        assert_eq!(surface.image_index_of(a), 0);
+        assert_eq!(surface.images.len(), 2);
     }
 }

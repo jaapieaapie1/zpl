@@ -110,7 +110,7 @@ impl CustomFont {
 }
 
 /// Whether `face` has outlines a PDF can embed subset. TrueType subsetting failures are
-/// survivable (pdf-renderer embeds the whole font instead); CFF ones are not, so CFF fonts
+/// survivable (pdf-renderer embeds the whole font instead); CFF ones cost glyphs, so CFF fonts
 /// get a trial subset up front. CFF2 / bitmap-only fonts are rejected. Decided here rather
 /// than per backend so all backends fall back to font 0 for the same fonts.
 fn usable(data: &[u8], face: &Face) -> bool {

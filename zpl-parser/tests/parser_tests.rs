@@ -1072,3 +1072,69 @@ fn download_object_binary_keeps_bytes() {
         .collect();
     assert_eq!(fonts, [vec![0xE9, b'~', 1]]);
 }
+
+fn too_large(result: Result<Vec<Command>, zpl_parser::error::ParseError>) -> usize {
+    match result {
+        Err(zpl_parser::error::ParseError::DecodedDataTooLarge { limit, .. }) => limit,
+        other => panic!("expected DecodedDataTooLarge, got {:?}", other.map(|c| c.len())),
+    }
+}
+
+#[test]
+fn graphics_share_one_decode_budget() {
+    // Each ^GF stays within its own page-sized cap (4000 x 32768), but together they used
+    // to decode to gigabytes: 16 of these took 2.1 GB from 525 KB of input.
+    let bomb = format!("^GFA,131072000,131072000,4000,{}^FS", ",".repeat(100));
+    let zpl = format!("^XA{}^XZ", bomb.repeat(4));
+    assert_eq!(too_large(Parser::new(&zpl).max_decoded_bytes(1 << 20).parse()), 1 << 20);
+    // Within the budget nothing changes: exactly the budget is allowed.
+    let one = Parser::new(&format!("^XA{bomb}^XZ")).max_decoded_bytes(400_000).parse().unwrap();
+    assert!(matches!(&one[1], Command::GraphicField { data, .. } if data.len() == 400_000 && data.iter().all(|&b| b == 0)));
+    // The default budget stops a single page-sized graphic too.
+    let page = format!("^XA^GFA,131072000,131072000,4000,{}^FS^XZ", ",".repeat(32_768));
+    assert_eq!(too_large(Parser::new(&page).parse()), zpl_parser::DEFAULT_MAX_DECODED_BYTES);
+}
+
+#[test]
+fn z64_graphics_and_fonts_share_the_decode_budget() {
+    let bomb = z64(&vec![0u8; 300_000]);
+    for zpl in [
+        format!("^XA^GFA,0,0,4000,:Z64:{bomb}:0000^FS^GFA,0,0,4000,:Z64:{bomb}:0000^FS^XZ"),
+        format!("~DGR:A.GRF,0,4000,:Z64:{bomb}:0000~DGR:B.GRF,0,4000,:Z64:{bomb}:0000"),
+        format!("~DYR:A,B,G,0,4000,:Z64:{bomb}:0000~DYR:B,B,G,0,4000,:Z64:{bomb}:0000"),
+        format!("~DYR:A,B,T,0,,:Z64:{bomb}:0000~DYR:B,A,T,0,,:Z64:{bomb}:0000"),
+        format!("~DUR:A.FNT,1,{}~DUR:B.FNT,1,{}", "00".repeat(300_000), "00".repeat(300_000)),
+    ] {
+        assert_eq!(too_large(Parser::new(&zpl).max_decoded_bytes(500_000).parse()), 500_000, "{}", &zpl[..20]);
+        assert!(Parser::new(&zpl).max_decoded_bytes(600_000).parse().is_ok(), "{}", &zpl[..20]);
+    }
+}
+
+#[test]
+fn download_object_z64_uses_a_plausible_declared_size() {
+    let bomb = z64(&vec![0u8; 100_000]);
+    // Far above the encoded length: the declared size is the decoded one.
+    assert_eq!(graphic_data(&format!("~DYR:A,B,G,5000,10,:Z64:{bomb}:0000")).1.len(), 5000);
+    // Close to the encoded length it may count encoded bytes: only the page bounds it.
+    let t = bomb.len() + 12;
+    assert_eq!(graphic_data(&format!("~DYR:A,B,G,{t},10,:Z64:{bomb}:0000")).1.len(), 100_000);
+}
+
+#[test]
+fn download_object_binary_starting_with_a_colon_stays_binary() {
+    assert_eq!(graphic_data("~DYR:A,B,G,2,1,:\u{ff}^XA^XZ").1, [b':', 0xFF]);
+    assert_eq!(graphic_data("~DYR:A,B,G,3,1, :\u{ff}^XA^XZ").1, [b' ', b':', 0xFF]);
+    let fonts: Vec<Vec<u8>> = Parser::new("~DYE:F.TTF,B,T,3,,:\u{ff}A^XA~DYE:G.TTF,B,T,2,, :^XZ")
+        .parse()
+        .unwrap()
+        .into_iter()
+        .filter_map(|c| match c {
+            Command::DownloadFont { data, .. } => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fonts, [vec![b':', 0xFF, b'A'], vec![b' ', b':']]);
+    // Z64 still decodes when the data starts with the marker.
+    let small = z64(&[0xAB; 30]);
+    assert_eq!(graphic_data(&format!("~DYR:A,B,G,30,1,:Z64:{small}:0000^XA^XZ")).1, vec![0xAB; 30]);
+}

@@ -5,6 +5,7 @@
 //! drawn with a text matrix whose negative `d` flips them upright in that y-down space.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 
 use pdf_writer::types::{LineJoinStyle, TextRenderingMode};
 use pdf_writer::{Buf, Content, Name, Str};
@@ -27,9 +28,16 @@ pub(crate) struct PdfSurface {
     /// images are in `image_index`). A size is hashed only once a second, different bitmap
     /// of it shows up, so a label's lone bitmap (or its ^PQ copies) is never hashed.
     image_sizes: HashMap<(u32, usize), (usize, bool)>,
-    /// (width, hash of data) -> index of the first image in `images` with that key, for the
-    /// hashed sizes, so a repeated bitmap is found without comparing it against every stored one.
+    /// (width, keyed hash of data) -> index of the first image in `images` with that key, for
+    /// the hashed sizes, so a repeated bitmap is found without comparing it against every
+    /// stored one.
     image_index: HashMap<(u32, u64), usize>,
+    /// Image index -> next image with the same `image_index` key. Only true hash collisions
+    /// land here, and the hash is keyed per process, so chains stay short: a collision is
+    /// resolved within its own bucket, never by scanning all images.
+    image_next: HashMap<usize, usize>,
+    /// Per-process randomly keyed SipHash, so bitmaps cannot be crafted to collide.
+    image_hasher: RandomState,
     /// Set when a reverse (^FR) element used the `/GsDiff` difference blend state.
     pub uses_difference: bool,
     /// Font last selected in the open text object.
@@ -52,6 +60,8 @@ impl PdfSurface {
             images: Vec::new(),
             image_sizes: HashMap::new(),
             image_index: HashMap::new(),
+            image_next: HashMap::new(),
+            image_hasher: RandomState::new(),
             uses_difference: false,
             text_font: None,
             text_tc: false,
@@ -64,10 +74,9 @@ impl PdfSurface {
 impl PdfSurface {
     /// Index of `mask` in `images`, added if no equal bitmap is stored yet. Equal means same
     /// width and data (which fixes the height). The first bitmap of a size is compared
-    /// directly; past that, bytes are compared only on a hash match, and a hash collision
-    /// falls back to the full scan, so the result is that of a linear search.
+    /// directly; past that, bytes are compared only against images with the same keyed hash,
+    /// so the result is that of a linear search without its cost.
     fn image_index_of(&mut self, mask: ImageMask) -> usize {
-        let same = |m: &ImageMask| m.width == mask.width && m.data == mask.data;
         let index = self.images.len();
         match self.image_sizes.get_mut(&(mask.width, mask.data.len())) {
             None => {
@@ -75,41 +84,40 @@ impl PdfSurface {
             }
             Some((first, hashed)) => {
                 let first = *first;
-                if same(&self.images[first]) {
+                if self.images[first].data == mask.data {
                     return first;
                 }
                 // Until now this size held only `first`: index it before looking up.
                 if !*hashed {
                     *hashed = true;
-                    self.image_index.insert((mask.width, hash_bytes(&self.images[first].data)), first);
+                    let h = self.image_hasher.hash_one(&self.images[first].data[..]);
+                    self.image_index.insert((mask.width, h), first);
                 }
-                let key = (mask.width, hash_bytes(&mask.data));
-                let found = match self.image_index.get(&key) {
-                    Some(&i) if same(&self.images[i]) => Some(i),
-                    Some(_) => self.images.iter().position(same),
-                    None => None,
-                };
-                if let Some(i) = found {
-                    return i;
+                let key = (mask.width, self.image_hasher.hash_one(&mask.data[..]));
+                match self.image_index.get(&key) {
+                    None => {
+                        self.image_index.insert(key, index);
+                    }
+                    Some(&head) => {
+                        // Walk this bucket's chain only; append to its end if no match.
+                        let mut i = head;
+                        loop {
+                            if self.images[i].data == mask.data {
+                                return i;
+                            }
+                            match self.image_next.get(&i) {
+                                Some(&next) => i = next,
+                                None => break,
+                            }
+                        }
+                        self.image_next.insert(i, index);
+                    }
                 }
-                self.image_index.entry(key).or_insert(index);
             }
         }
         self.images.push(mask);
         index
     }
-}
-
-/// FxHash-style hash of `data`, a word at a time: bitmaps can be large and only need to
-/// be told apart, not resist adversarial collisions (those just take the slow path).
-fn hash_bytes(data: &[u8]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mix = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(K);
-    let (words, rest) = data.as_chunks::<8>();
-    let h = words.iter().fold(mix(0, data.len() as u64), |h, &w| mix(h, u64::from_le_bytes(w)));
-    let mut tail = [0u8; 8];
-    tail[..rest.len()].copy_from_slice(rest);
-    mix(h, u64::from_le_bytes(tail))
 }
 
 impl Surface for PdfSurface {
@@ -318,12 +326,43 @@ mod tests {
         let mut surface = PdfSurface::new();
         let a = mask(1, &[1, 2]);
         let b = mask(1, &[3, 4]);
+        let c = mask(1, &[5, 6]);
         assert_eq!(surface.image_index_of(a.clone()), 0);
-        // Force `b` to collide with `a`.
-        surface.image_index.insert((b.width, hash_bytes(&b.data)), 0);
+        // Force `b` and `c` into `a`'s bucket: they must chain behind it, not alias it.
+        for m in [&b, &c] {
+            let h = surface.image_hasher.hash_one(&m.data[..]);
+            surface.image_index.insert((m.width, h), 0);
+        }
         assert_eq!(surface.image_index_of(b.clone()), 1);
+        assert_eq!(surface.image_index_of(c.clone()), 2);
+        assert_eq!(surface.image_next, HashMap::from([(0, 1), (1, 2)]));
         assert_eq!(surface.image_index_of(b), 1);
+        assert_eq!(surface.image_index_of(c), 2);
         assert_eq!(surface.image_index_of(a), 0);
-        assert_eq!(surface.images.len(), 2);
+        assert_eq!(surface.images.len(), 3);
+    }
+
+    /// Bitmaps crafted to collide under the old unkeyed FxHash-style hash made every lookup
+    /// scan all stored images (quadratic). The keyed hash must keep them in separate buckets.
+    #[test]
+    fn crafted_fx_collisions_do_not_chain() {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mix = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(K);
+        let h0 = mix(0, 16);
+        let target = 0x0123_4567_89ab_cdef_u64;
+        let mut surface = PdfSurface::new();
+        let n = 20_000u64;
+        for w0 in 0..n {
+            // Same old hash for every bitmap: w1 cancels whatever w0 did to the state.
+            let w1 = target ^ mix(h0, w0).rotate_left(5);
+            let data: Vec<u8> = w0.to_le_bytes().into_iter().chain(w1.to_le_bytes()).collect();
+            assert_eq!(surface.image_index_of(mask(1, &data)), w0 as usize);
+        }
+        assert_eq!(surface.images.len(), n as usize);
+        assert!(surface.image_next.len() < 4, "keyed hash collided {} times", surface.image_next.len());
+        // Repeats are still found.
+        let w1 = target ^ mix(h0, 7).rotate_left(5);
+        let data: Vec<u8> = 7u64.to_le_bytes().into_iter().chain(w1.to_le_bytes()).collect();
+        assert_eq!(surface.image_index_of(mask(1, &data)), 7);
     }
 }

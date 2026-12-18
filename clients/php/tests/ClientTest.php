@@ -8,6 +8,7 @@ use Caretly\Client;
 use Caretly\Exception\ApiException;
 use Caretly\Exception\AuthenticationException;
 use Caretly\Exception\BadRequestException;
+use Caretly\Exception\CaretlyException;
 use Caretly\Exception\OverloadedException;
 use Caretly\Exception\PayloadTooLargeException;
 use Caretly\Exception\PaymentRequiredException;
@@ -20,6 +21,7 @@ use Caretly\RenderOptions;
 use GuzzleHttp\Psr7\HttpFactory;
 use GuzzleHttp\Psr7\Response;
 use Http\Client\Exception\NetworkException;
+use Http\Client\Exception\RequestException;
 use Http\Mock\Client as MockClient;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -180,7 +182,61 @@ final class ClientTest extends TestCase
             self::fail('expected TransportException');
         } catch (TransportException $e) {
             self::assertStringNotContainsString('zpl_test_abc', $e->getMessage());
+            // Nor in a chained exception, which loggers print along with the message.
+            for ($t = $e; $t !== null; $t = $t->getPrevious()) {
+                self::assertStringNotContainsString('zpl_test_abc', $t->getMessage());
+            }
         }
+    }
+
+    public function testRefusedRequestDoesNotChainAnExceptionQuotingTheApiKey(): void
+    {
+        $request = (new HttpFactory())->createRequest('POST', 'http://localhost:8080/render');
+        $inner = new \RuntimeException('Invalid header value: Bearer zpl_test_abc');
+        $this->http->setDefaultException(new RequestException('request refused', $request, $inner));
+
+        try {
+            $this->client(maxRetries: 0)->render('^XA^XZ');
+            self::fail('expected CaretlyException');
+        } catch (CaretlyException $e) {
+            self::assertNull($e->getPrevious());
+            self::assertStringNotContainsString('zpl_test_abc', $e->getMessage());
+        }
+    }
+
+    public function testTransportErrorKeepsAChainWithoutTheApiKey(): void
+    {
+        $request = (new HttpFactory())->createRequest('POST', 'http://localhost:8080/render');
+        $this->http->setDefaultException(new NetworkException('Connection refused', $request));
+
+        try {
+            $this->client(maxRetries: 0)->render('^XA^XZ');
+            self::fail('expected TransportException');
+        } catch (TransportException $e) {
+            self::assertInstanceOf(NetworkException::class, $e->getPrevious());
+        }
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function nonAsciiApiKeys(): iterable
+    {
+        yield 'zero-width space' => ["zpl_live_se\u{200B}cret"];
+        yield 'accented letter' => ["zpl_live_s\u{E9}cret"];
+        yield 'nul byte' => ["zpl_live_se\0cret"];
+        yield 'tab' => ["zpl_live_se\tcret"];
+    }
+
+    #[DataProvider('nonAsciiApiKeys')]
+    public function testNonAsciiApiKeyIsRejectedWithoutQuotingIt(string $key): void
+    {
+        try {
+            $this->client(apiKey: $key);
+            self::fail('expected InvalidArgumentException');
+        } catch (InvalidArgumentException $e) {
+            self::assertStringNotContainsString('zpl_live', $e->getMessage());
+            self::assertStringNotContainsString('cret', $e->getMessage());
+        }
+        self::assertSame([], $this->http->getRequests());
     }
 
     public function testRenderPngShorthand(): void

@@ -15,14 +15,13 @@ from ._base import (
     BaseClient,
     PreparedRequest,
     TimeoutTypes,
+    chained_transport_error,
     error_from_response,
-    error_from_transport,
     is_healthy,
     is_retryable_error,
     is_retryable_transport_error,
     parse_render_response,
     retry_delay,
-    transport_cause,
 )
 from ._exceptions import CaretlyError
 from ._types import FileContent, Files, Format, RenderResult
@@ -161,13 +160,17 @@ class AsyncClient(BaseClient):
                 request.method, request.url, headers=request.headers, timeout=self.timeout
             )
         except httpx.TransportError as exc:
-            raise error_from_transport(exc) from transport_cause(exc)
-        return is_healthy(response)
+            failure = chained_transport_error(exc)
+        else:
+            return is_healthy(response)
+        # Raised outside the except block so it carries no __context__ (see chained_transport_error).
+        raise failure
 
     async def _send_render(self, request: PreparedRequest) -> RenderResult:
         attempt = 0
         while True:
             error: CaretlyError
+            failure: Optional[CaretlyError] = None
             try:
                 response = await self._http.request(
                     request.method,
@@ -178,14 +181,17 @@ class AsyncClient(BaseClient):
                     timeout=self.timeout,
                 )
             except httpx.TransportError as exc:
-                error = error_from_transport(exc)
+                error = chained_transport_error(exc)
                 if not is_retryable_transport_error(exc) or attempt >= self.max_retries:
-                    raise error from transport_cause(exc)
+                    failure = error
             else:
                 if response.is_success:
                     return parse_render_response(response)
                 error = error_from_response(response)
                 if not is_retryable_error(error) or attempt >= self.max_retries:
                     raise error
+            if failure is not None:
+                # Raised outside the except block so it carries no __context__.
+                raise failure
             await self._sleep(retry_delay(attempt, error))
             attempt += 1

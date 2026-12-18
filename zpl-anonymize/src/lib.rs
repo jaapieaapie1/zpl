@@ -9,7 +9,10 @@
 //! command is text and scrambled, name and all: a stray `^` or `~` in text (`~` ends a ^FX
 //! comment) followed by a made-up name, by a name in mixed case (`~Jansen`), or by a real
 //! name with parameters it does not take (`^Bakker`, `~HSandra`, `~DGerrit 0612345678`,
-//! image data that is no image).
+//! image data that is no image). In field data, up to ^FS, the end of the label or a ^FO or
+//! ^FT that starts the next field, and on the line of a ^FX comment, every command is text
+//! however it looks (`^FDDHR ^SEBASTIAAN^FS`, `^FXCall ~jd 0612345678`), its parameters and
+//! their digits included; only ^SF, which belongs to the field, stays.
 //!
 //! What is kept so the label still renders the same way:
 //! - ^FH hex escapes stay escapes: escaped letters and digits are replaced and escaped again.
@@ -43,8 +46,10 @@ pub fn anonymize(zpl: &str, key: &[u8; 32]) -> Anonymized {
     let words = Words { key };
     let mut out = Output { source: zpl, text: String::with_capacity(zpl.len()), copied: 0 };
     let mut field = Field::default();
+    let mut context = Context::default();
     let (mut scrambled, mut graphics) = (0, 0);
     for token in Tokenizer::new(zpl) {
+        let text = context.is_text(zpl, &token);
         match token {
             Token::StartToken | Token::EndToken | Token::FieldSeparator => field = Field::default(),
             Token::FieldData { data, .. } => {
@@ -55,10 +60,10 @@ pub fn anonymize(zpl: &str, key: &[u8; 32]) -> Anonymized {
                 out.replace(content, Field::default().scramble(content, &words));
                 scrambled += 1;
             }
-            Token::Command { prefix, name, params, span } if !keeps_shape(prefix, name, &params) => {
-                // Not a ZPL command, or one whose parameters are not what it takes: most
-                // likely a stray `^` or `~` in text (a `~` ends a ^FX comment), so its name
-                // and parameters are text too.
+            Token::Command { prefix, name, params, span } if text || !keeps_shape(prefix, name, &params) => {
+                // A command in the text of a field or comment, not a ZPL command, or one
+                // whose parameters are not what it takes: most likely a stray `^` or `~` in
+                // text (a `~` ends a ^FX comment), so its name and parameters are text too.
                 let prefix_len = zpl[span.start..].chars().next().map_or(1, char::len_utf8);
                 let text = &zpl[span.start + prefix_len..span.end];
                 out.replace(text, unknown_command_text(prefix, text, &words));
@@ -120,6 +125,121 @@ pub fn anonymize(zpl: &str, key: &[u8; 32]) -> Anonymized {
         }
     }
     Anonymized { zpl: out.finish(), scrambled, graphics }
+}
+
+/// Where in the label the tokens are: in the text of a field or a comment, where whatever
+/// follows a `^` or `~` is more text, or among the commands.
+#[derive(Default)]
+struct Context {
+    kind: Kind,
+    /// End of the last token with a span.
+    end: usize,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    #[default]
+    Commands,
+    /// Field data (^FD, ^FV, ^SN) up to ^FS, the end of the label, or the start of the next
+    /// field (^FO, ^FT).
+    Field,
+    /// A comment (^FX), up to the end of its line, or of the field or label.
+    Line,
+}
+
+impl Context {
+    /// Moves past `token`; whether it is a command that is text of a field or comment.
+    /// Constant work per token, apart from looking for a line break in the whitespace in
+    /// front of it and at its end.
+    fn is_text(&mut self, zpl: &str, token: &Token) -> bool {
+        let span = match token {
+            Token::StartToken | Token::EndToken | Token::FieldSeparator => {
+                self.kind = Kind::Commands;
+                return false;
+            }
+            Token::FieldData { span, .. } | Token::Unknown { span, .. } | Token::Command { span, .. } => *span,
+        };
+        if self.kind == Kind::Line && zpl[self.end.min(span.start)..span.start].contains('\n') {
+            self.kind = Kind::Commands;
+        }
+        self.end = span.end;
+        let text = match token {
+            Token::FieldData { .. } => {
+                self.kind = Kind::Field;
+                false
+            }
+            Token::Command { prefix, name, params, .. } => self.command(*prefix, name, params),
+            _ => false,
+        };
+        if self.kind == Kind::Line {
+            let s = &zpl[span.start..span.end];
+            if s[s.trim_end().len()..].contains('\n') {
+                self.kind = Kind::Commands;
+            }
+        }
+        text
+    }
+
+    fn command(&mut self, prefix: CommandPrefix, name: &str, params: &[&str]) -> bool {
+        let upper = match *name.as_bytes() {
+            [a, b] => [a.to_ascii_uppercase(), b.to_ascii_uppercase()],
+            _ => [0, 0],
+        };
+        let caret = prefix == CommandPrefix::Caret;
+        if self.kind == Kind::Commands {
+            match &upper {
+                b"FD" | b"FV" | b"SN" if caret => self.kind = Kind::Field,
+                b"FX" if caret => self.kind = Kind::Line,
+                _ => {}
+            }
+            return false;
+        }
+        match &upper {
+            // These change how the rest is read, as the tokenizer already did.
+            b"CC" | b"CT" | b"CD" => false,
+            b"FS" | b"XA" | b"XZ" if caret && keeps_shape(prefix, name, params) => {
+                self.kind = Kind::Commands;
+                false
+            }
+            b"FO" | b"FT" if caret && keeps_shape(prefix, name, params) && field_origin(params) => {
+                self.kind = Kind::Commands;
+                false
+            }
+            // Data again (scrambled as such), or a comment in it.
+            b"FD" | b"FV" if caret => {
+                self.kind = Kind::Field;
+                false
+            }
+            b"FX" if caret => false,
+            // Serialization belongs after the data of its field.
+            b"SF" if caret && self.kind == Kind::Field && name == "SF" => !serial_mask(params),
+            _ => true,
+        }
+    }
+}
+
+/// Parameters of a ^FO or ^FT that starts a field: at most a position in dots and a
+/// justification, so that a number in text (`^FT 0612345678`) is no position.
+fn field_origin(params: &[&str]) -> bool {
+    let coordinate = |p: &str| {
+        let digits = p.strip_prefix('-').unwrap_or(p);
+        p.is_empty() || (1..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    params.len() <= 3
+        && params.iter().take(2).all(|p| coordinate(p.trim()))
+        && params.get(2).is_none_or(|p| matches!(p.trim(), "" | "0" | "1" | "2"))
+}
+
+/// The parameters of a ^SF in field data: a mask with a lowercase increment or `%`
+/// (`dddd`, `AAd`, `%%dd`), so that a word in capitals (`^SFANNA`) is not one, and a
+/// numeric increment.
+fn serial_mask(params: &[&str]) -> bool {
+    let mask = params.first().map_or("", |p| p.trim());
+    let step = params.get(1).map_or("", |p| p.trim());
+    params.len() <= 2
+        && mask.bytes().all(|b| b"dDhHoOaAnN%".contains(&b))
+        && mask.bytes().any(|b| b"dhoan%".contains(&b))
+        && step.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Whether `name` (as the tokenizer reads it) is a ZPL II command, in any case. Generous:
@@ -883,6 +1003,65 @@ mod tests {
     }
 
     #[test]
+    fn commands_in_field_data_and_comments_are_text() {
+        // Up to ^FS, whatever follows a `^` or `~` in a field or on a comment's line is
+        // text, however much it looks like a command with parameters.
+        let cases: &[(&str, &[&str])] = &[
+            ("^XA^FO1,1^FDDHR ^SEBASTIAAN^FS^XZ", &["SEBASTIAAN", "BASTIAAN", "ASTIAAN", "^SE", "DHR"]),
+            ("^XA^FO1,1^FDMevr. ^ISABEL^FS^XZ", &["ISABEL", "SABEL", "^IS"]),
+            ("^XA^FO1,1^FD^IMKE de Vries^FS^XZ", &["IMKE", "^IM", "Vries"]),
+            ("^XA^FO1,1^FDMevr. ^ILONA^FS^XZ", &["ILONA", "LONA", "^IL"]),
+            ("^XA^FO1,1^FDdhr ^HFRANK^FS^XZ", &["FRANK", "RANK", "^HF"]),
+            ("^XA^FO1,1^FDdhr ^XGERRIT^FS^XZ", &["GERRIT", "ERRIT", "^XG"]),
+            ("^XA^FO1,1^FDdhr ^TOM^FS^XZ", &["TOM", "^TO"]),
+            ("^XA^FXklant ^ISABEL^FS^XZ", &["ISABEL", "SABEL", "^IS"]),
+            ("^XA^FXklant ^ILONA\n^FO1,1^FDx^FS^XZ", &["ILONA", "LONA", "^IL"]),
+            ("^XA^FO1,1^FDPiet ^by 0612345678^FS^XZ", &["Piet", "0612345678", "^by"]),
+            ("^XA^FO1,1^FDPIET ^BY 0612345678^FS^XZ", &["PIET", "0612345678", "^BY"]),
+            ("^XA^FXCall ~jd 0612345678^FS^XZ", &["Call", "0612345678", "~jd"]),
+            ("^XA^FXbel ~sd 0612345678\n^FO1,1^FDx^FS^XZ", &["0612345678", "~sd"]),
+            ("^XA^FO1,1^FDGeb. ^CI 12.05.1980^FS^XZ", &["12.05.1980", "1980", "^CI"]),
+            ("^XA^FO1,1^FDx ^BABE^FS^XZ", &["BABE", "^BA"]),
+            ("^XA^FO1,1^FDx ^GFA,2,2,1,BEEF^FS^XZ", &["BEEF", "^GF"]),
+            ("^XA^FXx ~DGR:A.GRF,2,1,CAFE^FS^XZ", &["CAFE", "~DG"]),
+            ("^XA^FO1,1^FDtel ^FT 0612345678^FS^XZ", &["0612345678", "^FT"]),
+            ("^XA^FO1,1^FDMevr. ^SFANNA^FS^XZ", &["ANNA", "^SF"]),
+            ("^xa^fo1,1^fdpiet ^by 0612345678^fs^xz", &["piet", "0612345678", "^by"]),
+        ];
+        for k in 0..16u8 {
+            for (zpl, gone) in cases {
+                let a = anonymize(zpl, &[k; 32]);
+                for g in *gone {
+                    assert!(!a.zpl.contains(g), "{g} in {} (from {zpl})", a.zpl);
+                }
+                assert_eq!(a.graphics, 0, "{}", a.zpl);
+                assert_eq!(a.zpl.replace(|c: char| c.is_alphanumeric(), "x"), zpl.replace(|c: char| c.is_alphanumeric(), "x"));
+                assert!(a.zpl.starts_with(&zpl[..6]) && a.zpl.ends_with(&zpl[zpl.len() - 6..]), "{}", a.zpl);
+                assert!(!zpl.contains("\n^FO1,1^FD") || a.zpl.contains("\n^FO1,1^FD"), "{}", a.zpl);
+            }
+        }
+    }
+
+    #[test]
+    fn fields_end_where_zpl_ends_them() {
+        // A new field (^FO, ^FT) or the end of the label ends a field without ^FS, a line
+        // break ends a comment, and ^SF belongs to its field.
+        for zpl in [
+            "^XA^FO1,1^FDFirst^FT10,20^FDNext^FS^XZ",
+            "^XA^FO1,1^FDFirst^FT^FDNext^FS^XZ",
+            "^XA^FO1,1^FDFirst^XZ^XA^FO2,2^FDx^FS^XZ",
+            "^XA^FX Top section\n^CF0,60^FO50,50^GB100,100,100^FS^XZ",
+            "^XA^FO1,1^FDZZ99^SFdddd,1^FS^FO2,2^FDA1^SFAAd,1^FS^XZ",
+        ] {
+            assert_eq!(skeleton(&run(zpl)), skeleton(zpl), "{zpl}");
+            let mut context = Context::default();
+            for t in Tokenizer::new(zpl) {
+                assert!(!context.is_text(zpl, &t), "{t:?} in {zpl}");
+            }
+        }
+    }
+
+    #[test]
     fn genuine_commands_of_every_shape_stay() {
         let zpl = "~HS~JA^XA^A0N,30,30^ADN,36^A@N,30,30,E:ARIAL.TTF^a0n,20^CWX,E:ANMDJ.TTF^FWN^LH0,0^LS-10^BY2,2.5,50\
             ^XGR:LOGO.GRF,1,1^XGLOGO,2,2^IME:IMG.PNG^DFR:FORM.ZPL^XFR:FORM.ZPL^IDR:*.*^HZO,R:FORM.ZPL\
@@ -906,9 +1085,11 @@ mod tests {
     /// Commands, outside data and comments, as (prefix, name, parameters); text and
     /// scrambled data only by kind.
     fn skeleton(zpl: &str) -> Vec<String> {
+        let mut context = Context::default();
         Tokenizer::new(zpl)
-            .map(|t| match t {
-                Token::Command { prefix, name, params, .. } if keeps_shape(prefix, name, &params) => {
+            .map(|t| (context.is_text(zpl, &t), t))
+            .map(|(text, t)| match t {
+                Token::Command { prefix, name, params, .. } if !text && keeps_shape(prefix, name, &params) => {
                     let upper = name.to_ascii_uppercase();
                     if ["FD", "FV", "FX", "SN", "KN", "NN", "FN"].contains(&upper.as_str()) {
                         format!("{prefix:?}{name} {}", params.len())
@@ -939,14 +1120,17 @@ mod tests {
             let a = anonymize(&zpl, &KEY);
             assert_eq!(skeleton(&a.zpl), skeleton(&zpl), "{}", file.display());
             assert_eq!(a.zpl.chars().count(), zpl.chars().count(), "{}", file.display());
-            // Every command but a stray `^c` in one field's data is ZPL to keep.
+            // Every command is ZPL to keep, but for a stray `^c` in one field's data and a
+            // ^FW that one test case puts in a field's data.
+            let mut context = Context::default();
             let text: Vec<_> = Tokenizer::new(&zpl)
-                .filter_map(|t| match t {
-                    Token::Command { prefix, name, params, .. } if !keeps_shape(prefix, name, &params) => Some(name),
+                .map(|t| (context.is_text(&zpl, &t), t))
+                .filter_map(|(text, t)| match t {
+                    Token::Command { prefix, name, params, .. } if text || !keeps_shape(prefix, name, &params) => Some(name),
                     _ => None,
                 })
                 .collect();
-            assert!(text.is_empty() || text == ["c"], "{text:?} in {}", file.display());
+            assert!(text.is_empty() || text == ["c"] || text == ["FW"], "{text:?} in {}", file.display());
         }
     }
 }

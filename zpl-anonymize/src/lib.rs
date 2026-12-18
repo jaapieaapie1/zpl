@@ -3,10 +3,13 @@
 //! random one of the same kind: a digit by a digit, an uppercase letter by an uppercase
 //! letter, a letter of another script by a letter near it in the same script. Length,
 //! spaces and punctuation stay, so the label lays out as before and its barcodes still
-//! encode, but it no longer says anything. Commands and their parameters stay as they are
-//! (a made-up command, such as a stray `~` in a comment, is text and scrambled as well),
+//! encode, but it no longer says anything. Commands and their parameters stay as they are,
 //! and so do graphics (^GF, ~DG, ~DY, ~DU, ~DT): an image cannot be scrambled, so
-//! [`Anonymized::graphics`] counts them for the reporter to check.
+//! [`Anonymized::graphics`] counts them for the reporter to check. What only looks like a
+//! command is text and scrambled, name and all: a stray `^` or `~` in text (`~` ends a ^FX
+//! comment) followed by a made-up name, by a name in mixed case (`~Jansen`), or by a real
+//! name with parameters it does not take (`^Bakker`, `~HSandra`, `~DGerrit 0612345678`,
+//! image data that is no image).
 //!
 //! What is kept so the label still renders the same way:
 //! - ^FH hex escapes stay escapes: escaped letters and digits are replaced and escaped again.
@@ -52,9 +55,10 @@ pub fn anonymize(zpl: &str, key: &[u8; 32]) -> Anonymized {
                 out.replace(content, Field::default().scramble(content, &words));
                 scrambled += 1;
             }
-            Token::Command { prefix, name, span, .. } if !known_command(prefix, name) => {
-                // Not a ZPL command: most likely a stray `^` or `~` in text (a `~` ends a
-                // ^FX comment), so its name and parameters are text too.
+            Token::Command { prefix, name, params, span } if !keeps_shape(prefix, name, &params) => {
+                // Not a ZPL command, or one whose parameters are not what it takes: most
+                // likely a stray `^` or `~` in text (a `~` ends a ^FX comment), so its name
+                // and parameters are text too.
                 let prefix_len = zpl[span.start..].chars().next().map_or(1, char::len_utf8);
                 let text = &zpl[span.start + prefix_len..span.end];
                 out.replace(text, unknown_command_text(prefix, text, &words));
@@ -72,7 +76,8 @@ pub fn anonymize(zpl: &str, key: &[u8; 32]) -> Anonymized {
                         }
                         scrambled += 1;
                     }
-                    (CommandPrefix::Caret, "FX") => {
+                    // Comments, and the printer's name and SNMP settings.
+                    (CommandPrefix::Caret, "FX" | "KN" | "NN") => {
                         for p in &params {
                             out.replace(p, Field::default().scramble(p, &words));
                         }
@@ -82,6 +87,13 @@ pub fn anonymize(zpl: &str, key: &[u8; 32]) -> Anonymized {
                     (CommandPrefix::Caret, "SN") => {
                         if let Some(p) = params.first() {
                             out.replace(p, Field::default().scramble(p, &words));
+                            scrambled += 1;
+                        }
+                    }
+                    // The prompt of ^FN1"Name".
+                    (CommandPrefix::Caret, "FN") => {
+                        if let Some(prompt) = params.first().and_then(|p| p.find('"').map(|i| &p[i..])) {
+                            out.replace(prompt, Field::default().scramble(prompt, &words));
                             scrambled += 1;
                         }
                     }
@@ -101,7 +113,7 @@ pub fn anonymize(zpl: &str, key: &[u8; 32]) -> Anonymized {
                     }
                     (CommandPrefix::Caret, "BY") => {}
                     (CommandPrefix::Caret, n) if n.len() == 2 && n.starts_with('B') => field.barcode = Some(name.clone()),
-                    (CommandPrefix::Caret, "GF") | (CommandPrefix::Tilde, "DG" | "DY" | "DU" | "DT") => graphics += 1,
+                    (CommandPrefix::Caret, "GF") | (CommandPrefix::Tilde, "DG" | "DY" | "DU" | "DT" | "DB" | "DS") => graphics += 1,
                     _ => {}
                 }
             }
@@ -185,6 +197,203 @@ fn known_command(prefix: CommandPrefix, name: &str) -> bool {
             _ => false,
         },
     }
+}
+
+/// Whether a command, as the tokenizer reads it, is ZPL to keep: a known command, its name
+/// in one case (`^FO` or `^fo`, not `~Ja` as in `~Jansen`), and parameters of the shape the
+/// command takes. Anything else is text that happens to follow a `^` or `~`.
+///
+/// The shapes are loose where the command is rare and strict where text looks like ZPL: a
+/// parameter is a number, a single character, a file name or path (`R:LOGO.GRF`, `E:*.*`),
+/// or hex with a digit (`3005FB63`); letters are in the case of the name. Commands without
+/// parameters take none, image data must be hex (ZPL compressed), `:Z64:` or `:B64:` data,
+/// and the counts in front of it numbers. Data and comments (^FD, ^FV, ^FX, ^SN) are always
+/// scrambled, so they take anything.
+fn keeps_shape(prefix: CommandPrefix, name: &str, params: &[&str]) -> bool {
+    if !known_command(prefix, name) {
+        return false;
+    }
+    let letters = || name.bytes().filter(u8::is_ascii_alphabetic);
+    let lower = letters().all(|b| b.is_ascii_lowercase());
+    if !lower && !letters().all(|b| b.is_ascii_uppercase()) {
+        return false;
+    }
+    let shape = Shape { lower };
+    let p = |i: usize| params.get(i).map_or("", |p| p.trim());
+    let all = |from: usize, f: &dyn Fn(&str) -> bool| params.iter().skip(from).all(|p| f(p.trim()));
+    let upper = |b: &[u8]| -> [u8; 2] {
+        match *b {
+            [a] => [a.to_ascii_uppercase(), 0],
+            [a, b, ..] => [a.to_ascii_uppercase(), b.to_ascii_uppercase()],
+            [] => [0, 0],
+        }
+    };
+    let generic = |p: &str| shape.param(p);
+    let file = |p: &str| shape.param(p) || shape.file(p);
+    match (prefix, &upper(name.as_bytes())) {
+        (CommandPrefix::Caret, b"FD" | b"FV" | b"FX" | b"SN" | b"KN" | b"NN") => true,
+        // No parameters.
+        (CommandPrefix::Caret, b"FS" | b"FR" | b"HH" | b"XB" | b"PH" | b"PP")
+        | (
+            CommandPrefix::Tilde,
+            b"JA" | b"HS" | b"PR" | b"PS" | b"HI" | b"HM" | b"HB" | b"HD" | b"HU" | b"JC" | b"JE" | b"JL" | b"JN" | b"JO" | b"JP"
+            | b"JR" | b"JX" | b"JB" | b"JQ" | b"JG" | b"WC" | b"WL" | b"KB" | b"NT" | b"DN" | b"PH" | b"PP",
+        ) => all(0, &str::is_empty),
+        // ^A takes the font and orientation in one: ^A0N, ^ADN, ^A@N.
+        (CommandPrefix::Caret, [b'A', 0]) => shape.font(p(0)) && all(1, &file),
+        // ^FN1, or with a prompt ^FN1"Name" (scrambled in `anonymize`).
+        (CommandPrefix::Caret, b"FN") => {
+            let n = p(0).bytes().take_while(u8::is_ascii_digit).count();
+            (n == p(0).len() || p(0)[n..].starts_with('"')) && all(1, &generic)
+        }
+        // ^SFa,b: the mask (`dd%%DD`) and the increment.
+        (CommandPrefix::Caret, b"SF") => {
+            p(0).bytes().all(|b| b"dDhHoOaAnN%".contains(&b)) && p(1).bytes().all(|b| b.is_ascii_alphanumeric()) && params.len() <= 2
+        }
+        (CommandPrefix::Tilde, b"HQ") => p(0).len() <= 2 && p(0).bytes().all(|b| shape.letter(b)) && params.len() <= 1,
+        // ^GFa,b,c,d,data: binary (B) and compressed binary (C) data can be any bytes.
+        (CommandPrefix::Caret, b"GF") => {
+            let format = p(0).to_ascii_uppercase();
+            matches!(format.as_str(), "A" | "B" | "C")
+                && (1..4).all(|i| number(p(i)))
+                && (format != "A" || image_data(p(4), p(2), p(3)))
+                && params.len() <= 5
+        }
+        // ~DGd:o.x,t,w,data
+        (CommandPrefix::Tilde, b"DG") => shape.file(p(0)) && number(p(1)) && number(p(2)) && image_data(p(3), p(1), p(2)) && params.len() <= 4,
+        // ~DYd:o,f,x,t,w,data: data in ASCII hex (A) or PNG as hex (P) is checked.
+        (CommandPrefix::Tilde, b"DY") => {
+            let format = p(1).to_ascii_uppercase();
+            shape.file(p(0))
+                && matches!(format.as_str(), "A" | "B" | "C" | "P")
+                && p(2).len() == 1
+                && number(p(3))
+                && (p(4).is_empty() || number(p(4)))
+                && (!matches!(format.as_str(), "A" | "P") || image_data(p(5), p(3), p(4)))
+                && params.len() <= 6
+        }
+        // ~DUd:o.x,s,data and the like: fonts and encodings in hex.
+        (CommandPrefix::Tilde, b"DU" | b"DT" | b"DE" | b"DS") => {
+            shape.file(p(0)) && number(p(1)) && image_data(p(2), p(1), "") && (params.len() <= 3 || all(3, &hex))
+        }
+        // ~DBd:o.x,a,h,w,base,space,#char,©,data: bitmap font, glyphs as `#xxxx.h.w.x.y.i.data`.
+        (CommandPrefix::Tilde, b"DB") => {
+            shape.file(p(0))
+                && p(1).len() <= 1
+                && (2..7).all(|i| p(i).is_empty() || number(p(i)))
+                && all(8, &|p| p.bytes().all(|b| b.is_ascii_hexdigit() || b == b'#' || b == b'.'))
+        }
+        // The CC, CT and CD character is read by the tokenizer, and may be anything.
+        (_, b"CC" | b"CT" | b"CD") => true,
+        // Commands that name stored objects, which may go without device and extension.
+        (
+            CommandPrefix::Caret,
+            b"XG" | b"IL" | b"IM" | b"IS" | b"ID" | b"DF" | b"XF" | b"TO" | b"WD" | b"HW" | b"HY" | b"HF" | b"SE" | b"CW" | b"FL" | b"HZ",
+        ) => all(0, &file),
+        _ => all(0, &generic),
+    }
+}
+
+/// Parameter shapes for a command whose name is in lowercase (`lower`) or uppercase.
+#[derive(Clone, Copy)]
+struct Shape {
+    lower: bool,
+}
+
+impl Shape {
+    /// An ASCII letter in the case of the command name (or a character that is no letter).
+    fn letter(self, b: u8) -> bool {
+        !b.is_ascii_alphabetic() || b.is_ascii_uppercase() != self.lower
+    }
+
+    /// A parameter most commands could take: nothing, one character, a number (`-10`,
+    /// `2.5`, `192.168.0.1`), hex with a digit in it, or a path with a device or extension.
+    fn param(self, p: &str) -> bool {
+        let b = p.as_bytes();
+        p.chars().nth(1).is_none()
+            || number(p)
+            || (b.iter().all(u8::is_ascii_hexdigit) && b.iter().any(u8::is_ascii_digit) && b.iter().all(|&b| self.letter(b)))
+            || path(p)
+    }
+
+    /// A stored object: a path, or a bare name like `LOGO` in the case of the command.
+    fn file(self, p: &str) -> bool {
+        path(p) || (1..=16).contains(&p.len()) && p.bytes().all(|b| (b.is_ascii_alphanumeric() || b == b'_' || b == b'-') && self.letter(b))
+    }
+
+    /// The font and orientation of ^A: `0`, `0N`, `DN`, `@N`.
+    fn font(self, p: &str) -> bool {
+        match *p.as_bytes() {
+            [f] => f == b'@' || f.is_ascii_digit() || f.is_ascii_alphabetic() && self.letter(f),
+            [f, o] => {
+                (f == b'@' || f.is_ascii_digit() || f.is_ascii_alphabetic() && self.letter(f))
+                    && b"NRIB".contains(&o.to_ascii_uppercase())
+                    && self.letter(o)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A number: an optional sign, then digits and dots with at least one digit.
+fn number(p: &str) -> bool {
+    let digits = p.strip_prefix(['-', '+']).unwrap_or(p);
+    digits.bytes().any(|b| b.is_ascii_digit()) && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn hex(p: &str) -> bool {
+    p.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A file with a device (`R:LOGO.GRF`, `E:*.*`, `B:`) or a name with an extension
+/// (`LOGO.GRF`).
+fn path(p: &str) -> bool {
+    let name_char = |b: &u8| b.is_ascii_alphanumeric() || b"_-$*?".contains(b);
+    match p.as_bytes() {
+        [d, b':', rest @ ..] => d.is_ascii_alphabetic() && rest.iter().all(|b| name_char(b) || *b == b'.'),
+        b => match b.iter().position(|&b| b == b'.') {
+            Some(dot) => {
+                let (name, ext) = (&b[..dot], &b[dot + 1..]);
+                !name.is_empty() && name.iter().all(name_char) && (1..=3).contains(&ext.len()) && ext.iter().all(name_char)
+            }
+            None => false,
+        },
+    }
+}
+
+/// Image or font data of `bytes` bytes in rows of `row` bytes: ASCII hex, optionally ZPL
+/// compressed (repeat counts G-Y and g-z in front of a digit, `,` `!` `:` for a row), that
+/// does not decode to more than `bytes` and a row (printers ignore the rest, and labels
+/// have some); or `:Z64:`/`:B64:` base64 with its CRC. Line breaks
+/// may be anywhere. Letters are mostly repeat counts, so the length is what tells text from
+/// an image: `Hello` would be thousands of nibbles.
+fn image_data(data: &str, bytes: &str, row: &str) -> bool {
+    if let Some(encoded) = data.strip_prefix(":Z64:").or_else(|| data.strip_prefix(":B64:")) {
+        let (base64, crc) = encoded.split_once(':').unwrap_or((encoded, ""));
+        return base64.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b) || b.is_ascii_whitespace())
+            && crc.trim().bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let Ok(bytes) = bytes.parse::<u64>() else { return false };
+    let row = row.parse::<u64>().ok().filter(|&r| r > 0).unwrap_or(bytes.max(1)) * 2;
+    let (mut nibbles, mut count) = (0u64, 0u64);
+    for b in data.bytes() {
+        match b {
+            b'0'..=b'9' | b'A'..=b'F' | b'a'..=b'f' => {
+                nibbles += count.max(1);
+                count = 0;
+            }
+            b'G'..=b'Y' => count += (b - b'F') as u64,
+            b'g'..=b'z' => count += (b - b'f') as u64 * 20,
+            b',' | b'!' if count == 0 => nibbles += row - nibbles % row,
+            b':' if count == 0 => nibbles += row,
+            b if b.is_ascii_whitespace() => {}
+            _ => return false,
+        }
+        if nibbles > bytes * 2 + row {
+            return false;
+        }
+    }
+    count == 0
 }
 
 /// `text`, the name and parameters of an unknown command, scrambled like other text. Should
@@ -638,5 +847,106 @@ mod tests {
         let out = run("^XA^RFW,H^FD3005FB63AC1F3681EC880468^FS^XZ");
         let f = fields(&out)[0];
         assert!(f.chars().all(|c| c.is_ascii_hexdigit()) && f != "3005FB63AC1F3681EC880468");
+    }
+
+    #[test]
+    fn stray_prefixes_spelling_real_commands_are_text() {
+        // A real command name followed by text that it does not take: the name is text too.
+        let cases: [(&str, &[&str]); 9] = [
+            ("^XA^FXx~DGR:A.GRF,2,1,Hello there^FS^XZ", &["Hello", "there"]),
+            ("^XA^FXx~DGR:A.GRF,2,1,Call 0612345678^FXy^GFA,8,8,1,Bel 0612345678^FS^XZ", &["Call", "Bel", "0612345678"]),
+            ("^XA^FXCall Jan~Jansen at 0612345678^FS^XZ", &["Jansen", "ansen", "nsen", "0612345678", "~Ja", "~JA"]),
+            ("^XA^FXCall~HSandra Visser^FS^XZ", &["Sandra", "andra", "Visser", "~HS"]),
+            ("^XA^FXnote~DGerrit 0612345678^FS^XZ", &["errit", "0612345678", "~DG"]),
+            ("^XA^FO1,1^FDPiet ^Bakker 0612345678^FS^XZ", &["Piet", "akker", "kker", "0612345678", "^Ba"]),
+            ("^XA^FX ~PRivate^FS^XZ", &["ivate", "~PR"]),
+            ("^XA^FDto ^BAKKER^FS^FDx ~DGR:A.GRF,2,1,Hello there^FS^FDy ^XGerrit^FS^XZ", &["BAKKER", "KKER", "Hello", "there", "errit"]),
+            ("^xa^fdcall ~jansen^fs^fxsee ~prive^fs^xz", &["jansen", "nsen", "prive", "rive"]),
+        ];
+        for k in 0..16u8 {
+            for (zpl, gone) in cases {
+                let a = anonymize(zpl, &[k; 32]);
+                for g in gone {
+                    assert!(!a.zpl.contains(g), "{g} in {} (from {zpl})", a.zpl);
+                }
+                assert_eq!(a.graphics, 0, "{}", a.zpl);
+                assert_eq!(a.zpl.replace(|c: char| c.is_alphanumeric(), "x"), zpl.replace(|c: char| c.is_alphanumeric(), "x"));
+                assert!(a.zpl.starts_with(&zpl[..3]) && a.zpl.ends_with(&zpl[zpl.len() - 3..]), "{}", a.zpl);
+                // No command left in the output that was text in the input.
+                for token in Tokenizer::new(&a.zpl) {
+                    if let Token::Command { prefix, name, .. } = token {
+                        assert!(!known_command(prefix, name) || ["FX", "FO", "FD", "xa", "fd", "fx", "fs", "xz"].contains(&name), "{name} in {}", a.zpl);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn genuine_commands_of_every_shape_stay() {
+        let zpl = "~HS~JA^XA^A0N,30,30^ADN,36^A@N,30,30,E:ARIAL.TTF^a0n,20^CWX,E:ANMDJ.TTF^FWN^LH0,0^LS-10^BY2,2.5,50\
+            ^XGR:LOGO.GRF,1,1^XGLOGO,2,2^IME:IMG.PNG^DFR:FORM.ZPL^XFR:FORM.ZPL^IDR:*.*^HZO,R:FORM.ZPL\
+            ^SFdd%%DD,1^FN1^RS8,B30^RFW,H,2,4^RZ1,12AB34CD^NS192.168.0.1^SC9600,8,N,1,X,N\
+            ~HQES^CI28^PQ1,0,1,Y^MMT^MNY^JUS^GFA,4,4,1,:Z64:eJxjYGAAAAAEAAE=:5A9C^FS\
+            ~DGR:A.GRF,6,2,FF\n,!:^FS~DGR:B.GRF,40,2,hF^FS~DYE:LOGO,A,P,4,,89504E47^XZ";
+        let a = anonymize(zpl, &KEY);
+        assert_eq!(a.zpl, zpl);
+        assert_eq!(a.graphics, 4);
+    }
+
+    #[test]
+    fn free_text_settings_and_prompts_are_scrambled() {
+        let out = run("^XA^KNWarehouse,Jan Smit^NNPrinter01,Piet^FN1\"Customer name\"^FS^XZ");
+        assert!(out.starts_with("^XA^KN") && out.contains("^NN") && out.contains("^FN1\""), "{out}");
+        for word in ["Warehouse", "Smit", "Piet", "Customer"] {
+            assert!(!out.contains(word), "{word} in {out}");
+        }
+    }
+
+    /// Commands, outside data and comments, as (prefix, name, parameters); text and
+    /// scrambled data only by kind.
+    fn skeleton(zpl: &str) -> Vec<String> {
+        Tokenizer::new(zpl)
+            .map(|t| match t {
+                Token::Command { prefix, name, params, .. } if keeps_shape(prefix, name, &params) => {
+                    let upper = name.to_ascii_uppercase();
+                    if ["FD", "FV", "FX", "SN", "KN", "NN", "FN"].contains(&upper.as_str()) {
+                        format!("{prefix:?}{name} {}", params.len())
+                    } else {
+                        format!("{prefix:?}{name} {params:?}")
+                    }
+                }
+                Token::Command { .. } | Token::Unknown { .. } => "text".into(),
+                Token::FieldData { .. } => "data".into(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sample_labels_keep_their_structure() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(format!("{root}/compat/cases"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "zpl"))
+            .collect();
+        assert!(files.len() > 100);
+        files.extend(["test.zpl", "labelary.zpl", "jelle.zpl"].map(|f| format!("{root}/{f}").into()));
+        for file in files {
+            // Labels are bytes; read them as Latin-1, as the renderers do.
+            let zpl: String = std::fs::read(&file).unwrap().iter().map(|&b| b as char).collect();
+            let a = anonymize(&zpl, &KEY);
+            assert_eq!(skeleton(&a.zpl), skeleton(&zpl), "{}", file.display());
+            assert_eq!(a.zpl.chars().count(), zpl.chars().count(), "{}", file.display());
+            // Every command but a stray `^c` in one field's data is ZPL to keep.
+            let text: Vec<_> = Tokenizer::new(&zpl)
+                .filter_map(|t| match t {
+                    Token::Command { prefix, name, params, .. } if !keeps_shape(prefix, name, &params) => Some(name),
+                    _ => None,
+                })
+                .collect();
+            assert!(text.is_empty() || text == ["c"], "{text:?} in {}", file.display());
+        }
     }
 }

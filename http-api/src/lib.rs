@@ -20,6 +20,11 @@
 //!   The 100 MiB cap applies to the decompressed body, checked while inflating, so a small
 //!   gzip that inflates past it gets 413 without being inflated in full. Corrupt gzip is a
 //!   400 and any other encoding a 415, whose `Accept-Encoding` lists the supported ones.
+//!   Bodies being read share a memory budget ([`admission::BODY_BUDGET_BYTES`]), taken as
+//!   the (decompressed) bytes arrive: when many large bodies arrive at once, the later ones
+//!   wait for it and are shed with 503 like an overloaded render.
+//! - A body that sends nothing for [`BODY_IDLE_TIMEOUT`] gets 408, as does a request not
+//!   answered within [`REQUEST_TIMEOUT`] (reading, queueing and rendering together).
 //! - Add `timings` (`?timings` or `?format=png&timings=1`) to get a `Server-Timing` header
 //!   with the duration of each stage, which browser devtools display as well. `read`
 //!   includes decompressing the body.
@@ -53,13 +58,13 @@ use std::sync::Arc;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use axum::body::{to_bytes, Body};
+use axum::body::Body;
 use axum::extract::multipart::MultipartError;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Query, Request};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use admission::{Admission, Shed};
+use admission::{Admission, BodyReservation, Shed};
 use axum::{Extension, Router};
 use billing::Billing;
 use pdf_renderer::PdfRenderer;
@@ -69,12 +74,19 @@ use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::map_request_body::MapRequestBodyLayer;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
+use tower_http::timeout::{RequestBodyTimeoutLayer, TimeoutLayer};
 use zpl_parser::Parser;
 use zpl_state_manager::{StateManager, DEFAULT_DPMM, DPMM_VALUES, MAX_PAGES};
 
 /// Largest accepted ZPL body, after decompression. A label that is one big ~DG bitmap is
 /// ~40-90 KB, so this fits a batch of about a thousand of them.
 pub const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
+/// Longest a request body may send nothing before the request gets 408; ample for any
+/// client still uploading.
+pub const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest a `/render` request may take in all, upload, queue and render included, before
+/// it gets 408. A maximum-size batch renders in seconds; this leaves room for slow uploads.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The playground's files: `ZPL_PLAYGROUND_DIR`, or `zpl-wasm/www` in this repository.
 pub fn playground_dir() -> PathBuf {
@@ -102,13 +114,16 @@ pub fn router_with_admission(dir: &Path, billing: Option<Arc<Billing>>, admissio
     Router::new()
         // The raw body has its own limit; this one is for multipart forms. Both count the
         // decompressed bytes, as the body is inflated before the handler reads it. The
-        // chained layers need their (never used) error type spelled out.
+        // chained layers need their (never used) error type spelled out. The idle timeout
+        // is on the body as it comes off the network, before inflating.
         .route(
             "/render",
             post(render)
                 .layer::<_, Infallible>(DefaultBodyLimit::max(MAX_BODY_BYTES))
                 .layer::<_, Infallible>(MapRequestBodyLayer::new(Body::new))
-                .layer::<_, Infallible>(RequestDecompressionLayer::new()),
+                .layer::<_, Infallible>(RequestDecompressionLayer::new())
+                .layer::<_, Infallible>(RequestBodyTimeoutLayer::new(BODY_IDLE_TIMEOUT))
+                .layer::<_, Infallible>(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, REQUEST_TIMEOUT)),
         )
         .route("/health", get(|| async { "ok" }))
         // The page loads its scripts relative to itself, so it needs the trailing slash.
@@ -336,10 +351,17 @@ fn is_multipart(headers: &HeaderMap) -> bool {
 /// The ZPL files in a form, in upload order: every part with a filename, or named `file`,
 /// `files` or `zpl`. Other fields are skipped. A file is named after its filename, or else
 /// its field name and position (`zpl #2`), for error messages.
-async fn read_files(mut multipart: Multipart) -> Result<Vec<(String, String)>, MultipartError> {
+/// The files take their share of the body budget as they arrive, in `reservation`.
+async fn read_files(
+    mut multipart: Multipart,
+    admission: &Admission,
+    reservation: &mut BodyReservation,
+) -> Result<Vec<(String, String)>, ReadError<MultipartError>> {
     let mut files = Vec::new();
     let mut index = 0;
-    while let Some(field) = multipart.next_field().await? {
+    // Bytes held so far, by all files.
+    let mut held = 0;
+    while let Some(mut field) = multipart.next_field().await? {
         index += 1;
         let field_name = field.name().unwrap_or("");
         let name = match field.file_name() {
@@ -347,10 +369,79 @@ async fn read_files(mut multipart: Multipart) -> Result<Vec<(String, String)>, M
             None if matches!(field_name, "file" | "files" | "zpl") => format!("{field_name} #{index}"),
             None => continue,
         };
-        let bytes = field.bytes().await?;
-        files.push((name, zpl_text(bytes.into())));
+        let mut bytes = Vec::new();
+        while let Some(chunk) = field.chunk().await? {
+            held += chunk.len();
+            admission.reserve_body(reservation, held).await.map_err(ReadError::Shed)?;
+            bytes.extend_from_slice(&chunk);
+        }
+        let zpl = budgeted_text(bytes, &mut held, admission, reservation).await.map_err(ReadError::Shed)?;
+        files.push((name, zpl));
     }
     Ok(files)
+}
+
+/// Why reading a body failed: the body itself (`E`), or the body budget ran out.
+enum ReadError<E> {
+    Body(E),
+    TooLarge,
+    Shed(Shed),
+}
+
+impl<E> From<E> for ReadError<E> {
+    fn from(e: E) -> Self {
+        ReadError::Body(e)
+    }
+}
+
+/// The raw body, taking its share of the body budget (in `reservation`) as it arrives.
+async fn read_body(
+    mut body: Body,
+    admission: &Admission,
+    reservation: &mut BodyReservation,
+) -> Result<String, ReadError<axum::Error>> {
+    use axum::body::HttpBody as _;
+    use http_body_util::BodyExt;
+    // An uncompressed body says its size: take its share and allocate once.
+    let hint = usize::try_from(body.size_hint().lower()).unwrap_or(usize::MAX);
+    if hint > MAX_BODY_BYTES {
+        return Err(ReadError::TooLarge);
+    }
+    admission.reserve_body(reservation, hint).await.map_err(ReadError::Shed)?;
+    let mut bytes = Vec::with_capacity(hint);
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame?.into_data() else { continue };
+        let len = bytes.len() + data.len();
+        if len > MAX_BODY_BYTES {
+            return Err(ReadError::TooLarge);
+        }
+        admission.reserve_body(reservation, len).await.map_err(ReadError::Shed)?;
+        bytes.extend_from_slice(&data);
+    }
+    let mut held = bytes.len();
+    budgeted_text(bytes, &mut held, admission, reservation).await.map_err(ReadError::Shed)
+}
+
+/// [`zpl_text`], first growing `reservation` for the string when it is larger than the
+/// bytes (non-UTF-8 text, where bytes over 0x7F take two). `held` counts the bytes all
+/// bodies of the request hold, `bytes` included.
+async fn budgeted_text(
+    bytes: Vec<u8>,
+    held: &mut usize,
+    admission: &Admission,
+    reservation: &mut BodyReservation,
+) -> Result<String, Shed> {
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(e) => {
+            let bytes = e.into_bytes();
+            let wide = bytes.iter().filter(|&&b| b >= 0x80).count();
+            // While converting, the bytes and the string are both held.
+            admission.reserve_body(reservation, *held + bytes.len() + wide).await?;
+            *held += wide;
+            Ok(zpl_text(bytes))
+        }
+    }
 }
 
 /// 503 for a request turned away under load. With `timings`, `Server-Timing` gives the
@@ -423,34 +514,39 @@ async fn render(
         Some(_) => return error(StatusCode::BAD_REQUEST, "dpmm must be 6, 8, 12 or 24 (dots per millimetre)"),
     };
 
+    // The body's share of the body budget, held until the render is done.
+    let mut reservation = BodyReservation::default();
+    let shed_while_reading = |shed| overloaded(shed, timings_enabled.then(|| vec![("read", start.elapsed())]), start);
     let input = if is_multipart(request.headers()) {
         let multipart = match Multipart::from_request(request, &()).await {
             Ok(multipart) => multipart,
             Err(rejection) => return rejection.into_response(),
         };
-        match read_files(multipart).await {
+        match read_files(multipart, &admission, &mut reservation).await {
             Ok(files) if files.is_empty() => {
                 return error(StatusCode::BAD_REQUEST, "no ZPL files in the form; send them as `file` parts")
             }
             Ok(files) => Input::Files(files),
-            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-                return error(StatusCode::PAYLOAD_TOO_LARGE, format!("body exceeds {MAX_BODY_BYTES} bytes"))
-            }
-            Err(e) if is_decompress_error(&e) => {
+            Err(ReadError::Shed(shed)) => return shed_while_reading(shed),
+            Err(ReadError::TooLarge) => return too_large(),
+            Err(ReadError::Body(e)) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return too_large(),
+            Err(ReadError::Body(e)) if is_body_timeout(&e) => return body_timed_out(),
+            Err(ReadError::Body(e)) if is_decompress_error(&e) => {
                 return error(StatusCode::BAD_REQUEST, format!("invalid compressed body: {}", e.body_text()))
             }
-            Err(e) => return error(e.status(), format!("failed to read form: {}", e.body_text())),
+            Err(ReadError::Body(e)) => return error(e.status(), format!("failed to read form: {}", e.body_text())),
         }
     } else {
-        match to_bytes(request.into_body(), MAX_BODY_BYTES).await {
-            Ok(body) => Input::Label(zpl_text(body.into())),
-            Err(e) if is_length_limit(&e) => {
-                return error(StatusCode::PAYLOAD_TOO_LARGE, format!("body exceeds {MAX_BODY_BYTES} bytes"))
-            }
-            Err(e) if is_decompress_error(&e) => {
+        match read_body(request.into_body(), &admission, &mut reservation).await {
+            Ok(zpl) => Input::Label(zpl),
+            Err(ReadError::Shed(shed)) => return shed_while_reading(shed),
+            Err(ReadError::TooLarge) => return too_large(),
+            Err(ReadError::Body(e)) if is_length_limit(&e) => return too_large(),
+            Err(ReadError::Body(e)) if is_body_timeout(&e) => return body_timed_out(),
+            Err(ReadError::Body(e)) if is_decompress_error(&e) => {
                 return error(StatusCode::BAD_REQUEST, format!("invalid compressed body: {e}"))
             }
-            Err(e) => return error(StatusCode::BAD_REQUEST, format!("failed to read body: {e}")),
+            Err(ReadError::Body(e)) => return error(StatusCode::BAD_REQUEST, format!("failed to read body: {e}")),
         }
     };
     let read = start.elapsed();
@@ -471,7 +567,7 @@ async fn render(
     // The ticket goes with the render: if the client hangs up, the render still holds its
     // slot until it is done.
     let result = tokio::task::spawn_blocking(move || {
-        let _ticket = ticket;
+        let _ticket = (ticket, reservation);
         // Only requests with an Idempotency-Key need it; microseconds for a typical label.
         let fingerprint = fingerprint_needed.then(|| input.fingerprint(format, page, dpmm));
         let rendered = match &input {
@@ -538,15 +634,33 @@ async fn render(
     response
 }
 
-fn is_length_limit(e: &axum::Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
+fn too_large() -> Response {
+    error(StatusCode::PAYLOAD_TOO_LARGE, format!("body exceeds {MAX_BODY_BYTES} bytes"))
+}
+
+fn body_timed_out() -> Response {
+    let seconds = BODY_IDLE_TIMEOUT.as_secs();
+    error(StatusCode::REQUEST_TIMEOUT, format!("the request body sent nothing for {seconds} s"))
+}
+
+/// Whether `e` or one of its sources is a `T`.
+fn caused_by<T: std::error::Error + 'static>(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(e);
     while let Some(err) = source {
-        if err.is::<http_body_util::LengthLimitError>() {
+        if err.is::<T>() {
             return true;
         }
         source = err.source();
     }
     false
+}
+
+fn is_length_limit(e: &axum::Error) -> bool {
+    caused_by::<http_body_util::LengthLimitError>(e)
+}
+
+fn is_body_timeout(e: &(dyn std::error::Error + 'static)) -> bool {
+    caused_by::<tower_http::timeout::TimeoutError>(e)
 }
 
 /// Whether reading the body failed because it does not decompress. The decompressor
@@ -625,6 +739,36 @@ mod tests {
 
         async fn text(response: Response) -> String {
             String::from_utf8(body_bytes(response).await).unwrap()
+        }
+
+        #[tokio::test]
+        async fn unbilled_until_revocations_load() {
+            // A new pod whose console fetches fail: requests are served, not billed.
+            let (billing, usage) = billing();
+            billing.await_revocations();
+            let response = send(&billing, "/render", Some(LIVE), &[("idempotency-key", "a")]).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-labels-billed"], "0");
+            assert!(usage.is_empty(), "no usage recorded while revocations are unknown");
+            // Once a list has loaded, billing as usual, and revoked keys are refused.
+            billing.set_revocations(&RevocationList::default());
+            let response = send(&billing, "/render", Some(LIVE), &[]).await;
+            assert_eq!(response.headers()["x-labels-billed"], "3");
+            assert_eq!(one_message(&usage).labels, 3);
+        }
+
+        #[tokio::test]
+        async fn same_idempotency_key_test_then_live_bills_live() {
+            let (billing, usage) = billing();
+            let headers = [("idempotency-key", "order-1")];
+            let test = send(&billing, "/render", Some(TEST), &headers).await;
+            assert_eq!(test.headers()["x-labels-billed"], "0");
+            let live = send(&billing, "/render", Some(LIVE), &headers).await;
+            assert_eq!(live.headers()["x-labels-billed"], "3");
+            let messages = usage.cut();
+            let ids: std::collections::HashSet<_> =
+                messages.iter().flat_map(|m| &m.idempotent).map(|i| i.request_id).collect();
+            assert_eq!(ids.len(), 2, "the test and the live render are different requests");
         }
 
         #[tokio::test]
@@ -1200,6 +1344,60 @@ mod tests {
     /// An endless gzip stream: `prefix`, then zeros forever. Each piece is a raw deflate
     /// run ended by a full flush, so the pieces concatenate into one valid stream. Counts
     /// the compressed bytes the server pulls into `pulled`.
+    #[tokio::test]
+    async fn bodies_share_a_memory_budget() {
+        let admission = Arc::new(Admission::new(2, 4, Duration::from_millis(50)));
+        let router = router_with_admission(&playground_dir(), None, admission.clone());
+        // Other bodies hold the whole budget: a new one waits for it, then is shed.
+        let mut others = BodyReservation::default();
+        admission.reserve_body(&mut others, admission::BODY_BUDGET_BYTES).await.unwrap();
+        let response = post_with(&router, "/render?timings", LABEL).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        drop(others);
+        assert_eq!(post_with(&router, "/render", LABEL).await.status(), StatusCode::OK);
+        // A gzip body inflating past the budget left: shed while inflating, not read in full.
+        let mut others = BodyReservation::default();
+        admission.reserve_body(&mut others, admission::BODY_BUDGET_BYTES - (4 << 20)).await.unwrap();
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let request = Request::post("/render")
+            .header(header::CONTENT_ENCODING, "gzip")
+            .body(endless_gzip(b"^XA", pulled.clone()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(pulled.load(Ordering::Relaxed) < 1 << 20, "stopped near the budget");
+    }
+
+    #[tokio::test]
+    async fn non_utf8_bodies_count_their_string() {
+        let admission = Admission::new(1, 1, Duration::from_millis(50));
+        let mut reservation = BodyReservation::default();
+        let n = 4 * admission::BODY_UNIT_BYTES;
+        let text = read_body(Body::from(vec![0xFFu8; n]), &admission, &mut reservation).await.ok().unwrap();
+        assert_eq!(text.len(), 2 * n);
+        // The bytes and the twice-as-long string were held together while converting.
+        assert_eq!(reservation.bytes(), 3 * n);
+        let mut reservation = BodyReservation::default();
+        read_body(Body::from(LABEL), &admission, &mut reservation).await.ok().unwrap();
+        assert_eq!(reservation.bytes(), admission::BODY_UNIT_BYTES);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_body_times_out() {
+        // One chunk, then nothing: 408 once the body has been idle too long.
+        use futures_util::StreamExt;
+        let stalled = futures_util::stream::once(async { Ok::<_, Infallible>(b"^XA".to_vec()) })
+            .chain(futures_util::stream::pending());
+        let request = Request::post("/render").body(Body::from_stream(stalled)).unwrap();
+        let response = router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+
+    async fn post_with(router: &Router, uri: &str, body: &'static str) -> Response {
+        router.clone().oneshot(Request::post(uri).body(Body::from(body)).unwrap()).await.unwrap()
+    }
+
     fn endless_gzip(prefix: &[u8], pulled: Arc<AtomicUsize>) -> Body {
         let deflate = |data: &[u8]| {
             let mut compress = flate2::Compress::new(flate2::Compression::best(), false);

@@ -45,18 +45,47 @@ async fn main() {
     if telemetry.enabled() {
         router = router.layer(axum::middleware::from_fn(zpl_http_api::telemetry::trace_request));
     }
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("server error");
-
-    // Every request is done: publish the usage still adding up, within the shutdown grace
-    // period (45 s in Kubernetes, 10 s of it in preStop).
-    if let Some(publisher) = publisher {
-        publisher.finish(std::time::Duration::from_secs(20)).await;
+    // Stop accepting on SIGTERM and let open requests finish, but only for DRAIN_TIMEOUT:
+    // a client holding a connection open must not keep the usage below from publishing
+    // before Kubernetes kills the pod.
+    let (signalled, on_signal) = tokio::sync::oneshot::channel::<()>();
+    let serve = axum::serve(listener, router).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = signalled.send(());
+    });
+    let drain_deadline = async move {
+        match on_signal.await {
+            Ok(()) => tokio::time::sleep(DRAIN_TIMEOUT).await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        result = std::future::IntoFuture::into_future(serve) => result.expect("server error"),
+        () = drain_deadline => tracing::warn!(
+            "requests still open {} s after the shutdown signal: closing them", DRAIN_TIMEOUT.as_secs()
+        ),
     }
-    telemetry.shutdown().await;
+
+    // Publish the usage still adding up, then flush telemetry, all within the shutdown
+    // grace period (45 s in Kubernetes, 10 s of it in preStop): drain, publish and telemetry
+    // take at most 10 + 17 + 6 s of the 35 s left after SIGTERM.
+    if let Some(publisher) = publisher {
+        publisher.finish(PUBLISH_TIMEOUT).await;
+    }
+    if tokio::time::timeout(TELEMETRY_TIMEOUT, telemetry.shutdown()).await.is_err() {
+        tracing::warn!("telemetry export did not finish within {} s", TELEMETRY_TIMEOUT.as_secs());
+    }
+    // Renders cut off by the drain deadline may still run on blocking threads; the runtime
+    // would wait for them on the way out, so exit now.
+    std::process::exit(0);
 }
+
+/// How long open requests may finish after the shutdown signal.
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long publishing the remaining usage may take at shutdown.
+const PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long flushing telemetry may take at shutdown.
+const TELEMETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// Resolves on Ctrl-C or, on Unix, SIGTERM (what Kubernetes and Docker send on stop).
 async fn shutdown_signal() {

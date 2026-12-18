@@ -11,4 +11,5 @@ zpl-parser = { path = "../zpl-parser", features = ["source-map"] }
 zpl-state-manager = { path = "../zpl-state-manager", features = ["source-map"] }
 png-renderer = { path = "../png-renderer", features = ["source-map"] }
 pdf-renderer = { path = "../pdf-renderer" }
+svg-renderer = { path = "../svg-renderer" }
 wasm-bindgen = "0.2"

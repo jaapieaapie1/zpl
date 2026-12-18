@@ -4,6 +4,8 @@
 //!   pixels for a `<canvas>`, plus its elements: where each one is drawn and which source
 //!   text produced it. Every label (^XA...^XZ, times its ^PQ copies) is a page.
 //! - `renderPdf(zpl, clock, dpmm)` renders all pages to PDF file bytes.
+//! - `renderSvg(zpl, clock, page, dpmm)` renders page `page` (0-based, clamped to the last)
+//!   to an SVG document; an SVG holds one page.
 //! - `fieldUnits(zpl, at, dpmm)` says how ^FO/^FT parameters at `at` map to printer dots,
 //!   so the editor can move a dragged field.
 //!
@@ -16,6 +18,7 @@
 
 use pdf_renderer::PdfRenderer;
 use png_renderer::PngRenderer;
+use svg_renderer::SvgRenderer;
 use wasm_bindgen::prelude::*;
 use zpl_parser::Parser;
 use zpl_parser::error::ParseError;
@@ -260,6 +263,18 @@ pub fn render_pdf(zpl: &str, clock: f64, dpmm: u32) -> Result<Vec<u8>, ParseFail
     Ok(PdfRenderer::for_page(&pages[0].0).render_pages(&pages))
 }
 
+/// Renders page `page` (0-based, clamped to the last) of `zpl` to an SVG document.
+#[wasm_bindgen(js_name = renderSvg)]
+pub fn render_svg(zpl: &str, clock: f64, page: u32, dpmm: u32) -> Result<String, ParseFailure> {
+    let dpmm = resolution(dpmm);
+    let commands = Parser::with_dpmm(zpl, dpmm)
+        .parse()
+        .map_err(|e| ParseFailure::new(zpl, e))?;
+    let pages = state(clock, dpmm).process_pages(commands);
+    let page = &pages[(page as usize).min(pages.len() - 1)];
+    Ok(SvgRenderer::for_page(&page.setup).render(&page.instructions))
+}
+
 /// For a ^FO/^FT command starting at UTF-16 offset `at`: `[printer dots per parameter
 /// unit, format dots per unit]`. The second is 1 when parameters are whole dots; anything
 /// else (^MU millimetres or inches, dpi conversion) takes fractional values.
@@ -389,6 +404,9 @@ mod tests {
 
         let pdf = render_pdf(zpl, 0.0, 8).ok().unwrap();
         assert!(String::from_utf8_lossy(&pdf).contains("/Count 3"));
+
+        assert!(render_svg(zpl, 0.0, 0, 8).ok().unwrap().contains("viewBox=\"0 0 100 "));
+        assert!(render_svg(zpl, 0.0, 9, 8).ok().unwrap().contains("viewBox=\"0 0 200 "));
     }
 
     #[test]
@@ -431,6 +449,12 @@ mod tests {
         // Only commands before the field count.
         assert_eq!(field_units("^XA^FO1,1^FS^MUm^XZ", 3, 8), [1.0, 1.0]);
         assert_eq!(byte_offset("é^FO", 1), 2);
+    }
+
+    #[test]
+    fn renders_svg() {
+        let svg = render_svg("^XA^FO10,10^A0N,20,20^FDhi^FS^XZ", 0.0, 0, 8).ok().unwrap();
+        assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
     }
 
     #[test]

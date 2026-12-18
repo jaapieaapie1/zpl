@@ -214,13 +214,7 @@ pub(crate) fn record_render(format: Format, dpmm: u32, files: usize, labels: usi
     if span.is_disabled() {
         return;
     }
-    span.record(
-        "zpl.format",
-        match format {
-            Format::Pdf => "pdf",
-            Format::Png => "png",
-        },
-    );
+    span.record("zpl.format", format.name());
     span.record("zpl.dpmm", dpmm);
     span.record("zpl.files", files);
     span.record("zpl.labels", labels);

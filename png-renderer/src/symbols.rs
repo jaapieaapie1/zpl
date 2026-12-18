@@ -3,13 +3,12 @@
 //! into an unrotated frame, then rotated and placed like the other barcodes.
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
-use image::{ImageBuffer, RgbImage};
-use imageproc::drawing;
+use image::RgbImage;
 use zpl_parser::command::{Code49Interpretation, PostalKind};
 use zpl_state_manager::{DrawInstruction, SymbolSpec};
 use zpl_symbols::{RowHeight, Stacked, composite, databar, maxicode, micropdf, postal, stacked};
 
-use crate::{BLACK, Interpretation, PngRenderer, WHITE, line_gap};
+use crate::{BLACK, Interpretation, PngRenderer, fill_area, line_gap, white_image};
 
 impl PngRenderer {
     pub(crate) fn render_symbol(&self, image: &mut RgbImage, instruction: &DrawInstruction) {
@@ -149,7 +148,7 @@ impl Heights {
 
 /// White frame of at least 1 x 1 dots.
 fn blank(w: u32, h: u32) -> RgbImage {
-    ImageBuffer::from_pixel(w.max(1), h.max(1), WHITE)
+    white_image(w.max(1), h.max(1))
 }
 
 /// Fills the dots covered by a rect whose edges are rounded to whole dots, clipped to `img`.
@@ -157,11 +156,7 @@ fn fill_rect(img: &mut RgbImage, x: f32, y: f32, w: f32, h: f32) {
     let clamp = |v: f32, max: u32| (v.round().max(0.0) as u32).min(max);
     let (x0, x1) = (clamp(x, img.width()), clamp(x + w, img.width()));
     let (y0, y1) = (clamp(y, img.height()), clamp(y + h, img.height()));
-    for py in y0..y1 {
-        for px in x0..x1 {
-            img.put_pixel(px, py, BLACK);
-        }
-    }
+    fill_area(img, (x0, x1), (y0, y1), BLACK);
 }
 
 /// Draws the dark runs of every row from `top` down; returns the bottom edge.
@@ -223,7 +218,7 @@ fn centered_text(img: &mut RgbImage, text: &str, cx: f32, baseline: f32, size: f
     let mut buf = [0u8; 4];
     for (i, c) in text.chars().enumerate() {
         let cx = (x + i as f32 * advance).round() as i32;
-        drawing::draw_text_mut(img, BLACK, cx, top, scale, &font, c.encode_utf8(&mut buf));
+        crate::glyphs::draw_text(img, cx, top, scale, &font, Some(MONO), c.encode_utf8(&mut buf));
     }
 }
 

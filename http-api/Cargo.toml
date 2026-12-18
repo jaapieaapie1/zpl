@@ -12,6 +12,7 @@ zpl-parser = { path = "../zpl-parser" }
 zpl-state-manager = { path = "../zpl-state-manager" }
 png-renderer = { path = "../png-renderer" }
 pdf-renderer = { path = "../pdf-renderer" }
+svg-renderer = { path = "../svg-renderer" }
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 http-body-util = "0.1"

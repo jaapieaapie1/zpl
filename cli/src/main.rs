@@ -1,5 +1,6 @@
 use pdf_renderer::PdfRenderer;
 use png_renderer::PngRenderer;
+use svg_renderer::SvgRenderer;
 use std::env;
 use std::io::{self, Read};
 use std::path::Path;
@@ -83,6 +84,7 @@ fn main() {
         .map(|(_, s)| s.as_str())
         .unwrap_or("output.png");
     let is_pdf = output_file.to_ascii_lowercase().ends_with(".pdf");
+    let is_svg = output_file.to_ascii_lowercase().ends_with(".svg");
 
     let mut timings = Timings::new();
 
@@ -104,12 +106,20 @@ fn main() {
     timings.mark("state");
 
     // One file per label: a PDF holds every page; images are written as `output.png`,
-    // `output-2.png`, `output-3.png`, ...
+    // `output-2.png`, `output-3.png`, ... (likewise `.svg`).
     let outputs: Vec<(String, Vec<u8>)> = if is_pdf {
         let pages: Vec<_> = pages.iter().map(|p| (p.setup, p.instructions.as_slice())).collect();
         let bytes = PdfRenderer::for_page(&pages[0].0).render_pages(&pages);
         timings.mark("render");
         vec![(output_file.to_string(), bytes)]
+    } else if is_svg {
+        let pages: Vec<_> = pages.iter().map(|p| (p.setup, p.instructions.as_slice())).collect();
+        let svgs = SvgRenderer::for_page(&pages[0].0).render_pages(&pages);
+        timings.mark("render");
+        svgs.into_iter()
+            .enumerate()
+            .map(|(i, svg)| (page_path(output_file, i + 1), svg.into_bytes()))
+            .collect()
     } else {
         pages
             .iter()
@@ -144,8 +154,9 @@ fn main() {
         let count = pages.len();
         println!("PDF ({count} page{}) saved to: {output_file}", if count == 1 { "" } else { "s" });
     } else {
+        let format = if is_svg { "SVG" } else { "PNG" };
         for (path, _) in &outputs {
-            println!("PNG saved to: {path}");
+            println!("{format} saved to: {path}");
         }
     }
 }

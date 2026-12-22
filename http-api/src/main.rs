@@ -1,7 +1,9 @@
 //! `zpl-server`: serves the rendering API. Listens on `ZPL_API_ADDR` (default
-//! `127.0.0.1:3000`). API keys and usage reporting: see `zpl_http_api::billing`; render
-//! concurrency and load shedding: see `zpl_http_api::admission`; logging and OpenTelemetry
-//! export: see `zpl_http_api::telemetry`.
+//! `127.0.0.1:3000`), and gRPC on `ZPL_GRPC_ADDR` when set (see `zpl_http_api::grpc`); both
+//! share API keys, rate limits and render slots. API keys and usage reporting: see
+//! `zpl_http_api::billing`; render concurrency and load shedding: see
+//! `zpl_http_api::admission`; logging and OpenTelemetry export: see
+//! `zpl_http_api::telemetry`.
 
 #[tokio::main]
 async fn main() {
@@ -38,6 +40,11 @@ async fn main() {
             std::process::exit(1);
         });
 
+    let grpc_addr = zpl_http_api::grpc::addr_from_env().unwrap_or_else(|e| {
+        tracing::error!("{e}");
+        std::process::exit(1);
+    });
+
     // Warm up while the first revocation list loads (that runs on another worker).
     zpl_http_api::warm_up();
     // Start with the revocation list in force when the console answers in time; without
@@ -47,18 +54,26 @@ async fn main() {
         zpl_http_api::billing::wait_for_first_revocations(first, zpl_http_api::billing::FIRST_FETCH_WAIT).await;
     }
 
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap_or_else(|e| {
-        tracing::error!("Failed to bind {addr}: {e}");
-        std::process::exit(1);
-    });
+    let listener = bind(&addr).await;
     tracing::info!(
         "Listening on http://{addr} (at most {} connections, request heads within {} s)",
         serve_config.max_connections,
         serve_config.header_read_timeout.as_secs()
     );
 
-    let mut router =
-        zpl_http_api::router_with_admission(&zpl_http_api::playground_dir(), billing, std::sync::Arc::new(admission));
+    let grpc_listener = match grpc_addr {
+        Some(grpc_addr) => {
+            let listener = bind(&grpc_addr.to_string()).await;
+            tracing::info!("Serving gRPC (h2c) on {grpc_addr}");
+            Some(listener)
+        }
+        None => None,
+    };
+
+    let admission = std::sync::Arc::new(admission);
+    let grpc = grpc_listener
+        .map(|listener| tokio::spawn(serve_grpc(listener, billing.clone(), admission.clone(), telemetry.enabled())));
+    let mut router = zpl_http_api::router_with_admission(&zpl_http_api::playground_dir(), billing, admission);
     if telemetry.enabled() {
         router = router.layer(axum::middleware::from_fn(zpl_http_api::telemetry::trace_request));
     }
@@ -67,6 +82,12 @@ async fn main() {
     // before Kubernetes kills the pod.
     if !zpl_http_api::server::serve(listener, router, serve_config, shutdown_signal()).await {
         tracing::warn!("requests still open {} s after the shutdown signal: closing them", DRAIN_TIMEOUT.as_secs());
+    }
+    // Drains alongside HTTP, from the same signal.
+    if let Some(grpc) = grpc
+        && let Err(e) = grpc.await
+    {
+        tracing::error!("gRPC server task failed: {e}");
     }
 
     // Publish the usage still adding up, then flush telemetry, all within the shutdown
@@ -81,6 +102,37 @@ async fn main() {
     // Renders cut off by the drain deadline may still run on blocking threads; the runtime
     // would wait for them on the way out, so exit now.
     std::process::exit(0);
+}
+
+async fn bind(addr: &str) -> tokio::net::TcpListener {
+    tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|e| {
+        tracing::error!("Failed to bind {addr}: {e}");
+        std::process::exit(1);
+    })
+}
+
+/// Serves gRPC until the shutdown signal, then drains for at most [`DRAIN_TIMEOUT`], like
+/// the HTTP server next to it.
+async fn serve_grpc(
+    listener: tokio::net::TcpListener,
+    billing: Option<std::sync::Arc<zpl_http_api::billing::Billing>>,
+    admission: std::sync::Arc<zpl_http_api::admission::Admission>,
+    traced: bool,
+) {
+    let drained = async {
+        shutdown_signal().await;
+        tokio::time::sleep(DRAIN_TIMEOUT).await;
+    };
+    tokio::select! {
+        result = zpl_http_api::grpc::serve(listener, billing, admission, traced, shutdown_signal()) => {
+            if let Err(e) = result {
+                tracing::error!("gRPC server error: {e}");
+            }
+        }
+        () = drained => {
+            tracing::warn!("gRPC calls still open {} s after the shutdown signal: closing them", DRAIN_TIMEOUT.as_secs());
+        }
+    }
 }
 
 /// How long open requests may finish after the shutdown signal.

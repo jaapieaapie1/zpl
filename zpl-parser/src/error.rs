@@ -50,6 +50,14 @@ pub enum ParseError {
     InvalidZ64Data {
         message: String,
     },
+
+    /// The graphics and fonts in the input decode to more than the parser's budget
+    /// ([`crate::Parser::max_decoded_bytes`]): compressed data can ask for far more memory
+    /// than its size, so the parse stops instead of decoding it.
+    DecodedDataTooLarge {
+        limit: usize,
+        span: Span,
+    },
 }
 
 impl Display for ParseError {
@@ -71,6 +79,13 @@ impl Display for ParseError {
                     f,
                     "Invalid justification received, gotten {} at position {}-{}",
                     value, span.start, span.end
+                )
+            }
+            Self::DecodedDataTooLarge { limit, span } => {
+                write!(
+                    f,
+                    "Graphic and font data decodes to more than {} bytes at position {}-{}",
+                    limit, span.start, span.end
                 )
             }
             _ => write!(f, "{:?}", self),

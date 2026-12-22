@@ -14,9 +14,10 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  # Build and test without any secret, so the tests and test dependencies never see the
+  # signing key or the Central Portal token.
+  build:
     runs-on: ubuntu-latest
-    environment: maven-central
     defaults:
       run:
         working-directory: clients/java
@@ -37,13 +38,40 @@ jobs:
             echo "tag $GITHUB_REF_NAME does not match project version $version"
             exit 1
           }
-          echo "VERSION=$version" >> "$GITHUB_ENV"
 
-      - name: Build, test and bundle
+      - name: Build and test
+        run: ./gradlew build
+
+  # Signing and uploading run in their own job, the only one with the release secrets. It
+  # runs the project's own Gradle build (no third-party plugins) but no tests, and does not
+  # restore the Gradle cache the build job wrote.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: maven-central
+    defaults:
+      run:
+        working-directory: clients/java
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-disabled: true
+
+      - name: Read the project version
+        run: echo "VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' build.gradle.kts)" >> "$GITHUB_ENV"
+
+      - name: Sign and bundle
         env:
           ORG_GRADLE_PROJECT_signingKey: ${{ secrets.MAVEN_SIGNING_KEY }}
           ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
-        run: ./gradlew build centralBundle
+        run: ./gradlew centralBundle
 
       # AUTOMATIC publishes as soon as the Central Portal has validated the bundle.
       - name: Upload to the Central Portal

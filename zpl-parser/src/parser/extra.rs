@@ -14,6 +14,23 @@ fn decode_hex(raw: &str) -> Vec<u8> {
     digits.chunks_exact(2).map(|p| p[0] << 4 | p[1]).collect()
 }
 
+/// Largest downloaded font kept (CJK TrueType fonts run to tens of megabytes).
+const MAX_FONT_BYTES: usize = 64 << 20;
+
+/// Raw binary data: the input is decoded one character per byte (Latin-1), so each
+/// character is one byte (UTF-8 would turn bytes >= 0x80 into two).
+fn latin1_bytes(raw: &str) -> Vec<u8> {
+    raw.chars().map(|c| c as u32 as u8).collect()
+}
+
+/// Whether ~DY data is Z64 / B64: for binary (`B`) objects only when it starts with the
+/// marker exactly, as the tokenizer decides (anything else is raw bytes, which may well
+/// start with `:` or whitespace); ASCII (`A`) data may be indented.
+fn is_base64_object(raw: &str, binary: bool) -> bool {
+    let raw = if binary { raw } else { raw.trim_start() };
+    raw.starts_with(":Z64:") || raw.starts_with(":B64:")
+}
+
 /// Parameter `i`, or "" when absent.
 fn param<'p>(params: &[&'p str], i: usize) -> &'p str {
     params.get(i).copied().unwrap_or("").trim()
@@ -297,70 +314,80 @@ impl Parser<'_> {
         })
     }
 
-    /// Decodes ~DG / ~DY bitmap data: Z64/B64, or (compressed) ASCII hex.
-    /// `size_hint` is the declared byte count.
-    fn decode_graphic(&self, raw: &str, bytes_per_row: u32, size_hint: u32) -> Result<Vec<u8>, ParseError> {
+    /// Decodes ~DG / ~DY bitmap data: Z64/B64, or (compressed) ASCII hex, keeping at most
+    /// `limit` bytes.
+    fn decode_graphic(&self, raw: &str, bytes_per_row: u32, limit: usize) -> Result<Vec<u8>, ParseError> {
         let raw = raw.trim();
         if raw.starts_with(":Z64:") || raw.starts_with(":B64:") {
-            self.decode_z64_data(&graphic::without_whitespace(raw))
+            self.decode_z64_data(&graphic::without_whitespace(raw), limit)
         } else {
-            Ok(self.decode_hex_data(raw, bytes_per_row, size_hint))
+            Ok(self.decode_hex_data(raw, bytes_per_row, limit))
         }
     }
 
     fn parse_download_graphic(&self, params: &[&str], span: Span) -> Result<Command, ParseError> {
         // ~DGd:o.x,t,w,data
         let total = self.u32_or(params, 1, 0, span).unwrap_or(0);
-        let bytes_per_row = self.u32_or(params, 2, 0, span)?;
+        let bytes_per_row = self.u32_or(params, 2, 0, span)?.min(graphic::MAX_BYTES_PER_ROW);
         let raw = graphic::data_param(params, 3);
+        let limit = self.budget_limit(graphic::bitmap_limit(bytes_per_row as usize, total as usize));
         Ok(Command::DownloadGraphic {
             name: param(params, 0).to_string(),
             bytes_per_row,
-            data: self.decode_graphic(&raw, bytes_per_row, total)?,
+            data: self.charge(self.decode_graphic(&raw, bytes_per_row, limit)?, span)?,
         })
     }
 
     /// ~DYd:f,b,x,t,w,data. Only GRF bitmaps (`x` = G) can be drawn; other objects (fonts,
     /// PNG, ...) are ignored.
     fn parse_download_object(&self, params: &[&str], span: Span) -> Option<Result<Command, ParseError>> {
-        let format = param(params, 1).to_ascii_uppercase();
+        let binary = !param(params, 1).eq_ignore_ascii_case("A");
         let raw = || graphic::data_param(params, 5);
         match param(params, 2).to_ascii_uppercase().as_str() {
             "G" => {}
             // TrueType (T), TrueType extension (E) and OpenType (O... firmware dependent).
             "T" | "E" | "O" => {
                 let raw = raw();
-                let data = if raw.trim_start().starts_with(':') {
-                    match self.decode_graphic(&raw, 0, 0) {
-                        Ok(d) => d,
-                        Err(e) => return Some(Err(e)),
-                    }
-                } else if format == "A" {
-                    decode_hex(&raw)
+                let data = if is_base64_object(&raw, binary) {
+                    self.decode_z64_data(&graphic::without_whitespace(raw.trim()), self.budget_limit(MAX_FONT_BYTES))
+                } else if binary {
+                    Ok(latin1_bytes(&raw))
                 } else {
-                    raw.into_owned().into_bytes()
+                    Ok(decode_hex(&raw))
                 };
-                return Some(Ok(Command::DownloadFont { name: param(params, 0).to_string(), data }));
+                let data = data.and_then(|data| self.charge(data, span));
+                return Some(data.map(|data| Command::DownloadFont { name: param(params, 0).to_string(), data }));
             }
             _ => return Some(Ok(Command::Comment { text: String::new() })),
         }
         let bytes_per_row = match self.u32_or(params, 4, 0, span) {
-            Ok(v) => v,
+            Ok(v) => v.min(graphic::MAX_BYTES_PER_ROW),
             Err(e) => return Some(Err(e)),
         };
-        let total = self.u32_or(params, 3, 0, span).unwrap_or(0);
+        let total = self.u32_or(params, 3, 0, span).unwrap_or(0) as usize;
         let raw = raw();
-        let data = if param(params, 1).eq_ignore_ascii_case("A") || raw.trim_start().starts_with(':') {
-            self.decode_graphic(&raw, bytes_per_row, total)
+        let data = if is_base64_object(&raw, binary) {
+            // Whether `t` counts the encoded or the decoded bytes varies. Well over the
+            // encoded length it can only be the decoded size, and bounds it like ^GF's;
+            // otherwise only the page does.
+            let declared = if total >= raw.len().saturating_mul(2) { total } else { 0 };
+            let limit = self.budget_limit(graphic::bitmap_limit(bytes_per_row as usize, declared));
+            self.decode_z64_data(&graphic::without_whitespace(raw.trim()), limit)
+        } else if !binary {
+            let limit = self.budget_limit(graphic::bitmap_limit(bytes_per_row as usize, total));
+            Ok(self.decode_hex_data(raw.trim(), bytes_per_row, limit))
         } else {
-            Ok(raw.into_owned().into_bytes())
+            // Binary: the tokenizer took exactly `t` characters, one per byte.
+            Ok(latin1_bytes(&raw))
         };
+        let data = data.and_then(|data| self.charge(data, span));
         Some(data.map(|data| Command::DownloadGraphic { name: param(params, 0).to_string(), bytes_per_row, data }))
     }
 
     /// ~DUd:o.x,s,data / ~DTd:o.x,s,data: the font file as ASCII hex.
-    fn parse_download_font(&self, params: &[&str], _span: Span) -> Result<Command, ParseError> {
-        Ok(Command::DownloadFont { name: param(params, 0).to_string(), data: decode_hex(&params.get(2..).map(|p| p.join(",")).unwrap_or_default()) })
+    fn parse_download_font(&self, params: &[&str], span: Span) -> Result<Command, ParseError> {
+        let data = decode_hex(&graphic::data_param(params, 2));
+        Ok(Command::DownloadFont { name: param(params, 0).to_string(), data: self.charge(data, span)? })
     }
 
     fn parse_data_matrix(&self, params: &[&str], span: Span) -> Result<Command, ParseError> {

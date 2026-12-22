@@ -35,6 +35,110 @@ pub static OCR_A: &[u8] = include_bytes!("../fonts/OCRA.ttf");
 const WHITE: Rgb<u8> = Rgb([255, 255, 255]);
 const BLACK: Rgb<u8> = Rgb([0, 0, 0]);
 
+/// Largest page side in printer dots: ^LL goes up to 32000 (docs/commands/zpl/LL.md) and no
+/// printhead is that wide. Also the largest font size (docs/commands/zpl/A.md), bar code
+/// height and module size drawn.
+pub const MAX_DOTS: u32 = 32000;
+
+/// Largest page in pixels: the longest label on a 600 dpi printhead 4096 dots (6.8 inches)
+/// wide. Larger pages are cut off at the bottom, as media shorter than the label would.
+pub const MAX_PAGE_PIXELS: u64 = 4096 * MAX_DOTS as u64;
+
+/// Symbols wider or taller than this many dots (only from absurd data and sizes) are not
+/// drawn: their geometry stays well inside `u32`. What is drawn of any symbol is clipped to
+/// the page before anything is allocated (see [`Window`]).
+const MAX_SYMBOL_DOTS: u64 = 1 << 30;
+
+/// A page `width` x `height` format dots at `scale` printer dots per format dot, cut down so
+/// that in printer dots it is at most [`MAX_DOTS`] each way and [`MAX_PAGE_PIXELS`] in all.
+fn page_size(width: u32, height: u32, (num, den): (u32, u32)) -> (u32, u32) {
+    let (num, den) = (num.max(1) as u64, den.max(1) as u64);
+    // Largest format size that is at most `max` printer dots, rounded as `printer_dots` does.
+    let format = |max: u64| ((max + 1) * den - 1 - den / 2) / num;
+    let width = (width as u64).min(format(MAX_DOTS as u64));
+    let printer_w = ((width * num + den / 2) / den).max(1);
+    let height = (height as u64).min(format(MAX_DOTS as u64)).min(format(MAX_PAGE_PIXELS / printer_w));
+    (width as u32, height as u32)
+}
+
+/// The part of a `w` x `h` image that lands on the page when it is drawn turned by an
+/// orientation with its turned top-left corner at a page position: columns `x0..x0 + w`
+/// and rows `y0..y0 + h` of the unturned image, whose turned copy goes at
+/// (`page_x`, `page_y`). Text and symbol images are drawn only this far, so a field far
+/// larger than the page (fonts up to 32000 dots, symbols of absurd sizes) allocates at most
+/// a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Window {
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    page_x: i64,
+    page_y: i64,
+}
+
+impl Window {
+    /// The visible part of an image `size` large turned by `orientation` (as
+    /// `imageops::rotate90` and friends turn it) at `(x, y)` on a `page`; `None` when nothing
+    /// of it is.
+    fn visible(size: (u32, u32), orientation: Orientation, (x, y): (i64, i64), page: (u32, u32)) -> Option<Self> {
+        let (tw, th) = (size.0 as i64, size.1 as i64);
+        let (rw, rh) = match orientation {
+            Orientation::Normal | Orientation::Rotated180 => (tw, th),
+            Orientation::Rotated90 | Orientation::Rotated270 => (th, tw),
+        };
+        let (rx0, rx1) = ((-x).max(0), (page.0 as i64 - x).min(rw));
+        let (ry0, ry1) = ((-y).max(0), (page.1 as i64 - y).min(rh));
+        if rx0 >= rx1 || ry0 >= ry1 {
+            return None;
+        }
+        // Back to the unturned image: rotate90 takes (sx, sy) to (th - 1 - sy, sx), rotate180
+        // to (tw - 1 - sx, th - 1 - sy), rotate270 to (sy, tw - 1 - sx).
+        let ((sx0, sx1), (sy0, sy1)) = match orientation {
+            Orientation::Normal => ((rx0, rx1), (ry0, ry1)),
+            Orientation::Rotated90 => ((ry0, ry1), (th - rx1, th - rx0)),
+            Orientation::Rotated180 => ((tw - rx1, tw - rx0), (th - ry1, th - ry0)),
+            Orientation::Rotated270 => ((tw - ry1, tw - ry0), (rx0, rx1)),
+        };
+        Some(Self {
+            x0: sx0 as u32,
+            y0: sy0 as u32,
+            w: (sx1 - sx0) as u32,
+            h: (sy1 - sy0) as u32,
+            page_x: x + rx0,
+            page_y: y + ry0,
+        })
+    }
+
+    /// A white image of the window.
+    pub(crate) fn image(&self) -> RgbImage {
+        white_image(self.w, self.h)
+    }
+
+    /// [`fill_area`] on the window's image in the whole image's coordinates.
+    pub(crate) fn fill(&self, image: &mut RgbImage, (x0, x1): (u32, u32), (y0, y1): (u32, u32), color: Rgb<u8>) {
+        let x = (x0.saturating_sub(self.x0), x1.saturating_sub(self.x0));
+        fill_area(image, x, (y0.saturating_sub(self.y0), y1.saturating_sub(self.y0)), color);
+    }
+
+    /// Rows `rows` of the whole image filled by `draw_row` drawing one row (in the whole
+    /// image's coordinates) and copying it down: only the visible rows.
+    fn rows(&self, image: &mut RgbImage, rows: std::ops::Range<u32>, mut draw_row: impl FnMut(&mut RgbImage, u32)) {
+        let (start, end) = (rows.start.max(self.y0), rows.end.min(self.y0.saturating_add(self.h)));
+        if start >= end {
+            return;
+        }
+        draw_row(image, start);
+        let first = start - self.y0;
+        repeat_row(image, first, first + 1..end - self.y0);
+    }
+
+    /// The window's offset, for text drawn at whole-image positions.
+    pub(crate) fn offset(&self) -> (i32, i32) {
+        (self.x0 as i32, self.y0 as i32)
+    }
+}
+
 /// A white `width` x `height` image: one memset, where `ImageBuffer::from_pixel` zeroes the
 /// buffer and then writes it again pixel by pixel.
 pub(crate) fn white_image(width: u32, height: u32) -> RgbImage {
@@ -416,6 +520,8 @@ fn custom_font(data: &Arc<Vec<u8>>) -> Option<FontArc> {
 impl TextFont {
     fn new(name: FontName, custom: Option<&Arc<Vec<u8>>>, height: u32, width: u32, dpmm: u32) -> Self {
         use ab_glyph::Font;
+        // Scalable fonts go up to 32000 dots (docs/commands/zpl/A.md).
+        let (height, width) = (height.min(MAX_DOTS), width.min(MAX_DOTS));
         if let (None, Some(cell)) = (custom, bitmap_cell(name, dpmm)) {
             let data = bitmap_face(name);
             let font = FontArc::try_from_slice(data).expect("Error loading font");
@@ -554,15 +660,16 @@ impl TextFont {
         text.chars().map(|c| scaled.h_advance(self.font.glyph_id(c))).sum()
     }
 
-    /// Draws one line with the top of its capitals at `top`.
-    fn draw(&self, image: &mut RgbImage, x: i32, top: i32, line: &str) {
-        let y = top - self.y_offset;
+    /// Draws one line with the top of its capitals at `top`, every pixel moved by
+    /// `-(ox, oy)` (`image` being a [`Window`] of the text box).
+    fn draw(&self, image: &mut RgbImage, x: i32, top: i32, line: &str, (ox, oy): (i32, i32)) {
+        let y = top - self.y_offset - oy;
         let face = match self.data {
             layout::FontData::Static(d) => Some(d),
             layout::FontData::Shared(_) => None,
         };
         match self.cell {
-            None => glyphs::draw_text(image, x, y, self.scale, &self.font, face, line),
+            None => glyphs::draw_text(image, x - ox, y, self.scale, &self.font, face, line),
             Some((pitch, offset)) => {
                 use ab_glyph::{Font, ScaleFont};
                 let scale_x = self.font.as_scaled(self.scale).h_scale_factor();
@@ -576,7 +683,7 @@ impl TextFont {
                         false => f32::INFINITY,
                     };
                     let offset = offset.max(-left);
-                    let cx = (x as f32 + i as f32 * pitch + offset).round() as i32;
+                    let cx = (x as f32 + i as f32 * pitch + offset).round() as i32 - ox;
                     glyphs::draw_text(image, cx, y, self.scale, &self.font, face, c.encode_utf8(&mut buf));
                 }
             }
@@ -727,13 +834,14 @@ impl Interpretation {
         self.char_advance * text.chars().count() as f32
     }
 
-    /// Draws `text` one character per pitch, starting at `x` with its baseline at `baseline`.
-    pub(crate) fn draw(&self, image: &mut RgbImage, text: &str, x: f32, baseline: f32) {
+    /// Draws `text` one character per pitch, starting at `x` with its baseline at `baseline`,
+    /// every pixel moved by `-(ox, oy)` (`image` being a [`Window`] of the symbol's image).
+    pub(crate) fn draw(&self, image: &mut RgbImage, text: &str, x: f32, baseline: f32, (ox, oy): (i32, i32)) {
         let text_y = baseline - self.ascent;
         let mut buf = [0u8; 4];
         for (i, ch) in text.chars().enumerate() {
             let ch_x = x + i as f32 * self.char_advance;
-            let (x, y) = (ch_x.round() as i32, text_y.round() as i32);
+            let (x, y) = (ch_x.round() as i32 - ox, text_y.round() as i32 - oy);
             glyphs::draw_text(image, x, y, self.scale, &self.font, Some(self.face), ch.encode_utf8(&mut buf));
         }
     }
@@ -784,6 +892,30 @@ fn encode_linear(kind: LinearKind, data: &str) -> Option<LinearSymbol> {
     Some(symbol)
 }
 
+/// ^FB / ^TB text split at its forced line breaks (`\&`), with `\\` unescaped to a
+/// backslash; escapes are read left to right, so `\\&` is a backslash and an `&`.
+fn paragraphs(text: &str) -> Vec<std::borrow::Cow<'_, str>> {
+    if !text.contains('\\') {
+        return vec![text.into()];
+    }
+    let mut out = vec![String::new()];
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some('&')) => {
+                chars.next();
+                out.push(String::new());
+            }
+            ('\\', Some('\\')) => {
+                chars.next();
+                out.last_mut().expect("one paragraph at least").push('\\');
+            }
+            _ => out.last_mut().expect("one paragraph at least").push(c),
+        }
+    }
+    out.into_iter().map(Into::into).collect()
+}
+
 /// Greedy word wrap of `text` into lines no wider than `width` (the first line) or
 /// `width - indent` (the others). `\&` forces a line break; overlong words are split.
 #[cfg(test)]
@@ -801,7 +933,8 @@ fn wrap_lines_with(measure: &dyn Fn(&str) -> f32, text: &str, width: u32, indent
         if lines.is_empty() { width as f32 } else { width.saturating_sub(indent).max(1) as f32 }
     };
     let suffix = if hyphenate { "-" } else { "" };
-    for paragraph in text.split("\\&") {
+    for paragraph in paragraphs(text) {
+        let paragraph: &str = &paragraph;
         let mut line = String::new();
         for word in paragraph.split(' ').filter(|w| !w.is_empty()) {
             let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
@@ -841,7 +974,10 @@ impl PngRenderer {
         Self::with_debug(width, height, false)
     }
 
+    /// A renderer for a `width` x `height` page, cut down to [`MAX_DOTS`] each way and
+    /// [`MAX_PAGE_PIXELS`] in all.
     pub fn with_debug(width: u32, height: u32, debug: bool) -> Self {
+        let (width, height) = page_size(width, height, (1, 1));
         Self {
             width,
             height,
@@ -857,13 +993,19 @@ impl PngRenderer {
 
     /// Renderer for a label's page settings: size, printer resolution, ^JM / ^MU format
     /// scale and ^PO / ^PM. The image has one pixel per printer dot.
+    /// The page is cut down to [`MAX_DOTS`] printer dots each way and [`MAX_PAGE_PIXELS`]
+    /// in all (^PW60000^LL60000 would otherwise be an 11 GB image).
     pub fn for_page(page: &PageSetup, debug: bool) -> Self {
+        let scale = (page.scale.0.max(1), page.scale.1.max(1));
+        let (width, height) = page_size(page.width, page.height, scale);
         Self {
+            width,
+            height,
             dpmm: page.dpmm,
-            scale: page.scale,
+            scale,
             inverted: page.inverted,
             mirrored: page.mirrored,
-            ..Self::with_debug(page.width, page.height, debug)
+            ..Self::with_debug(0, 0, debug)
         }
     }
 
@@ -1171,7 +1313,7 @@ impl PngRenderer {
 
         // The unrotated text box: as wide as the text (or the ^FB block), one line height per
         // row, with the top of the capitals at the top of each row.
-        let mut rows: Vec<(i32, i32, String)> = Vec::new();
+        let mut rows: Vec<(i64, i64, String)> = Vec::new();
         // ^FPR: how far the text is moved back along its direction. Labelary ends the line
         // (its first character, drawn last on the right) an 'M' minus the gap after the
         // origin, so a bitmap font's first cell starts at the origin.
@@ -1179,28 +1321,33 @@ impl PngRenderer {
         // ^FB: the block is as tall as its maximum number of lines; rows left empty below
         // the text still count when placing it (rotated, or by ^FT).
         let mut unused = 0i64;
-        let per_char = !advanced && (char_gap > 0 || direction != FieldDirection::Horizontal);
-        let (box_w, box_h, last_row_top) = match block {
+        // ^FPV, ^FPR and a ^FP gap place the characters one by one, with or without ^PA
+        // (which then only decides their order and glyphs).
+        let per_char = char_gap > 0 || direction != FieldDirection::Horizontal;
+        let char_gap = char_gap.min(MAX_DOTS);
+        let (box_w, box_h, last_row_top): (u64, u64, i64) = match block {
             None if per_char && direction == FieldDirection::Vertical => {
-                // ^FPV: one character per line, left-aligned, the ^FP gap between the lines
-                // (docs/commands/zpl/FP.md; Labelary ignores the gap here).
-                let step = height + char_gap;
+                // ^FPV: one character per line in logical order, left-aligned, the ^FP gap
+                // between the lines (docs/commands/zpl/FP.md; Labelary ignores the gap here).
+                let step = (height + char_gap) as i64;
                 let mut widest = 0.0f32;
                 for (i, c) in text.chars().enumerate() {
                     let c = c.to_string();
                     widest = widest.max(measure(&c));
-                    rows.push((0, (i as u32 * step) as i32, c));
+                    rows.push((0, i as i64 * step, c));
                 }
-                let n = rows.len().max(1) as u32;
-                (widest.ceil() as u32, (n - 1) * step + height, ((n - 1) * step) as i32)
+                let last = (rows.len().max(1) - 1) as i64 * step;
+                (widest.ceil() as u64, (last + height as i64) as u64, last)
             }
             None if per_char => {
-                // ^FPH / ^FPR with a gap between the characters, drawn one by one.
+                // ^FPH / ^FPR with a gap between the characters, drawn one by one; with ^PA
+                // in display order.
                 let gap = char_gap as f32;
                 let mut pen = 0.0f32;
+                let shown = if advanced { layout::visual_string(text_layout, text) } else { text.to_string() };
                 let chars: Vec<char> = match direction {
-                    FieldDirection::Reverse => text.chars().rev().collect(),
-                    _ => text.chars().collect(),
+                    FieldDirection::Reverse => shown.chars().rev().collect(),
+                    _ => shown.chars().collect(),
                 };
                 for (i, c) in chars.into_iter().enumerate() {
                     let c = c.to_string();
@@ -1208,31 +1355,31 @@ impl PngRenderer {
                         pen += gap;
                     }
                     let advance = measure(&c);
-                    rows.push((pen.round() as i32, 0, c));
+                    rows.push((pen.round() as i64, 0, c));
                     pen += advance;
                 }
                 if direction == FieldDirection::Reverse {
                     back = pen - (measure("M") - gap);
                 }
-                (pen.ceil() as u32, height, 0)
+                (pen.ceil() as u64, height as u64, 0)
             }
             None => {
                 rows.push((0, 0, display(text.to_string())));
-                (measure(text).ceil() as u32, height, 0)
+                (measure(text).ceil() as u64, height as u64, 0)
             }
             Some(b) => {
                 let line_height = (height as i32 + b.line_spacing).max(1);
                 // ^TB lines are further apart than ^FB ones (Labelary).
                 let pitch = font.text_block_pitch();
                 let row_top = |row: usize| match b.clip_height {
-                    Some(_) => (row as f32 * pitch).round() as i32,
-                    None => row as i32 * line_height,
+                    Some(_) => (row as f32 * pitch).round() as i64,
+                    None => row as i64 * line_height as i64,
                 };
                 let mut lines = wrap_lines_with(&measure, text, b.width, b.hanging_indent, b.clip_height.is_none() && !advanced);
                 if let Some(clip) = b.clip_height {
                     // ^TB: lines starting below the block are dropped; the last one is cut
                     // off at the block's bottom edge.
-                    let fit = (0..lines.len()).take_while(|&i| row_top(i) < clip as i32).count().max(1);
+                    let fit = (0..lines.len()).take_while(|&i| row_top(i) < clip as i64).count().max(1);
                     lines.truncate(fit);
                 }
                 let max_rows = b.max_lines.max(1) as usize;
@@ -1257,7 +1404,7 @@ impl PngRenderer {
                             if k > 0 {
                                 pen += space + extra;
                             }
-                            rows.push((pen.round() as i32, top, word.to_string()));
+                            rows.push((pen.round() as i64, top, word.to_string()));
                             pen += measure(word);
                         }
                         continue;
@@ -1267,48 +1414,29 @@ impl PngRenderer {
                         BlockJustification::Center => indent + free / 2.0,
                         BlockJustification::Right => indent + free,
                     };
-                    rows.push((x_off.round() as i32, top, display(line)));
+                    rows.push((x_off.round() as i64, top, display(line)));
                 }
                 let last_top = row_top(last_row);
                 if b.clip_height.is_none() {
                     unused = (max_rows - 1 - last_row) as i64 * line_height as i64;
                 }
-                let box_h = b.clip_height.unwrap_or(last_top as u32 + height);
-                (b.width.max(1), box_h, last_top)
+                let box_h = b.clip_height.map_or(last_top as u64 + height as u64, |c| c as u64);
+                (b.width.max(1) as u64, box_h, last_top)
             }
         };
-        if box_w == 0 || box_h == 0 {
-            return;
-        }
-
         // Drawn with a margin so accents and descenders outside the box are kept.
         let margin = height / 2 + 2;
-        let mut temp: RgbImage = ImageBuffer::from_pixel(box_w + 2 * margin, box_h + 2 * margin, WHITE);
-        for (x_off, top, line) in &rows {
-            let (x_off, top) = (x_off + margin as i32, top + margin as i32);
-            match &primary {
-                Some(p) => {
-                    use ab_glyph::{Font, ScaleFont};
-                    let laid = layout::layout_line(p, font.cap_em, text_layout, line);
-                    let baseline = (top - font.y_offset) as f32 + font.font.as_scaled(font.scale).ascent();
-                    layout::draw_line(&mut temp, p, &laid, x_off as f32, baseline);
-                }
-                None => font.draw(&mut temp, x_off, top, line),
-            }
+        let temp_size = (box_w + 2 * margin as u64, box_h + 2 * margin as u64);
+        // Only absurd text (a million characters at the largest size) is this large.
+        if box_w == 0 || box_h == 0 || temp_size.0 > MAX_SYMBOL_DOTS || temp_size.1 > MAX_SYMBOL_DOTS {
+            return;
         }
-        if let Some(clip) = block.and_then(|b| b.clip_height) {
-            let bottom = (margin + clip).min(temp.height());
-            for y in bottom..temp.height() {
-                for x in 0..temp.width() {
-                    temp.put_pixel(x, y, WHITE);
-                }
-            }
-        }
+        let temp_size = (temp_size.0 as u32, temp_size.1 as u32);
 
         // ^FO: the rotated box's top-left is the origin. ^FT: the start of the last line's
         // baseline is, so find where that point lands in the rotated box.
         let (w, h) = (box_w as i64, box_h as i64 + unused);
-        let baseline = (last_row_top + font.cap) as i64 + unused;
+        let baseline = last_row_top + font.cap as i64 + unused;
         let (rotated_w, (px, py)) = match orientation {
             Orientation::Normal => (w, (0, baseline)),
             Orientation::Rotated90 => (h, (h - baseline, 0)),
@@ -1338,6 +1466,49 @@ impl PngRenderer {
             Orientation::Rotated180 => y += unused,
             Orientation::Normal | Orientation::Rotated270 => {}
         }
+        if self.debug && x >= 0 && y >= 0 {
+            let (bw, bh) = match orientation {
+                Orientation::Normal | Orientation::Rotated180 => (box_w, box_h),
+                Orientation::Rotated90 | Orientation::Rotated270 => (box_h, box_w),
+            };
+            self.draw_debug_box(image, x as u32, y as u32, bw as u32, bh as u32, Rgb([255, 0, 0]));
+        }
+
+        // Only the part of the box on the page is drawn: a field far larger than the page
+        // (fonts go up to 32000 dots) costs no more than the page.
+        let at = (x - margin as i64, y - margin as i64);
+        let Some(win) = Window::visible(temp_size, orientation, at, image.dimensions()) else { return };
+        let mut temp = win.image();
+        let (ox, oy) = (win.x0 as i64, win.y0 as i64);
+        // Rows that cannot reach the window (glyphs stay within a couple of line heights of
+        // their row) are not drawn at all: a long ^FPV field off the page costs nothing.
+        let reach = 2 * (height.max(font.char_w) as i64 + margin as i64);
+        let (wx, wy) = (ox..ox + win.w as i64, oy..oy + win.h as i64);
+        for (x_off, top, line) in &rows {
+            let (x_off, top) = (x_off + margin as i64, top + margin as i64);
+            if top + reach < wy.start || top - reach > wy.end {
+                continue;
+            }
+            if line.chars().nth(1).is_none() && (x_off + reach < wx.start || x_off - reach > wx.end) {
+                continue;
+            }
+            // Positions in the whole box, moved onto the window pixel by pixel, so that every
+            // glyph lands on the same pixels however much of the box is drawn.
+            let (x_off, top, offset) = (x_off as i32, top as i32, (ox as i32, oy as i32));
+            match &primary {
+                Some(p) => {
+                    use ab_glyph::{Font, ScaleFont};
+                    let laid = layout::layout_line(p, font.cap_em, text_layout, line);
+                    let baseline = (top - font.y_offset) as f32 + font.font.as_scaled(font.scale).ascent();
+                    layout::draw_line(&mut temp, p, &laid, x_off as f32, baseline, offset);
+                }
+                None => font.draw(&mut temp, x_off, top, line, offset),
+            }
+        }
+        if let Some(clip) = block.and_then(|b| b.clip_height) {
+            let bottom = margin.saturating_add(clip);
+            win.fill(&mut temp, (0, temp_size.0), (bottom, temp_size.1), WHITE);
+        }
 
         let rotated = match orientation {
             Orientation::Normal => temp,
@@ -1345,11 +1516,7 @@ impl PngRenderer {
             Orientation::Rotated180 => image::imageops::rotate180(&temp),
             Orientation::Rotated270 => image::imageops::rotate270(&temp),
         };
-        if self.debug && x >= 0 && y >= 0 {
-            let (bw, bh) = (rotated.width() - 2 * margin, rotated.height() - 2 * margin);
-            self.draw_debug_box(image, x as u32, y as u32, bw, bh, Rgb([255, 0, 0]));
-        }
-        self.overlay_at(image, &rotated, x - margin as i64, y - margin as i64);
+        self.overlay_at(image, &rotated, win.page_x, win.page_y);
     }
 
     /// Copies the non-white pixels of `source` onto `target` at (`x`, `y`), clipping at the edges.
@@ -1475,22 +1642,34 @@ impl PngRenderer {
         }
     }
 
-    /// Places the unrotated image of a symbol whose bars are the `bars_w` x `bars_h` box at
-    /// (`bars_x`, `bars_y`): ^FO puts the rotated bars' top-left on (`x`, `y`), ^FT (`bottom`)
-    /// the bars' bottom-left corner, rotated with the symbol. Right-justified (`right`, z=1)
-    /// the rotated bars end at `x`, and start no further left than the page edge (Labelary).
-    /// The interpretation line follows the bars wherever it lands. 2D symbols are all bars.
-    fn place_bars(
+    /// Where the unrotated image (`size`) of a symbol whose bars are the `bars_w` x `bars_h`
+    /// box at (`bars_x`, `bars_y`) goes, as the part of it on the page ([`Window`]): ^FO puts
+    /// the rotated bars' top-left on (`x`, `y`), ^FT (`bottom`) the bars' bottom-left corner,
+    /// rotated with the symbol. Right-justified (`right`, z=1) the rotated bars end at `x`,
+    /// and start no further left than the page edge (Labelary). The interpretation line
+    /// follows the bars wherever it lands. 2D symbols are all bars. Draw the window and hand
+    /// it to [`PngRenderer::place_window`].
+    pub(crate) fn bars_window(
         &self,
-        image: &mut RgbImage,
-        temp: &RgbImage,
+        page: (u32, u32),
+        size: (u32, u32),
+        origin: Origin,
+        orientation: Orientation,
+        bars: (u32, u32, u32, u32),
+    ) -> Option<Window> {
+        Window::visible(size, orientation, Self::bars_at(size, origin, orientation, bars), page)
+    }
+
+    /// Top-left on the page of the turned image (see [`PngRenderer::bars_window`]).
+    fn bars_at(
+        size: (u32, u32),
         (x, y, bottom, right): Origin,
         orientation: Orientation,
         (bars_x, bars_y, bars_w, bars_h): (u32, u32, u32, u32),
-    ) {
+    ) -> (i64, i64) {
         let (x, y) = (x as i64, y as i64);
         let (bx, by, bw, bh) = (bars_x as i64, bars_y as i64, bars_w as i64, bars_h as i64);
-        let (tw, th) = (temp.width() as i64, temp.height() as i64);
+        let (tw, th) = (size.0 as i64, size.1 as i64);
         // Top-left of the rotated bars on the page.
         let (left, top) = match (bottom, orientation) {
             (false, _) | (true, Orientation::Rotated90) => (x, y),
@@ -1503,21 +1682,37 @@ impl PngRenderer {
             Orientation::Normal | Orientation::Rotated180 => (left - bw).max(0),
             Orientation::Rotated90 | Orientation::Rotated270 => (left - bh).max(0),
         };
-        let (x, y) = match orientation {
+        match orientation {
             Orientation::Normal => (left - bx, top - by),
             Orientation::Rotated90 => (left - (th - by - bh), top - bx),
             Orientation::Rotated180 => (left - (tw - bx - bw), top - (th - by - bh)),
             Orientation::Rotated270 => (left - by, top - (tw - bx - bw)),
-        };
+        }
+    }
+
+    /// The whole of a symbol image `temp` placed by its bars (see [`PngRenderer::bars_window`]),
+    /// for symbols of a fixed, small size.
+    pub(crate) fn place_bars(&self, image: &mut RgbImage, temp: &RgbImage, origin: Origin, orientation: Orientation, bars: (u32, u32, u32, u32)) {
+        let (x, y) = Self::bars_at(temp.dimensions(), origin, orientation, bars);
         self.overlay_turned(image, temp, orientation, x, y);
+    }
+
+    /// Overlays `temp`, the drawn [`Window`] `win` of a symbol's image, turned by `orientation`.
+    pub(crate) fn place_window(&self, image: &mut RgbImage, temp: &RgbImage, win: Window, orientation: Orientation) {
+        self.overlay_turned(image, temp, orientation, win.page_x, win.page_y);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_code128(&self, image: &mut RgbImage, at: Origin, data: &str, orientation: Orientation, height: u32, module_width: u32, print_interpretation_line: bool, print_interpretation_line_above: bool, mode: Code128Mode) {
         let code = code128::encode(data, mode);
-        let bar_width = module_width.max(1);
+        let bar_width = module_width.clamp(1, MAX_DOTS);
+        let height = height.min(MAX_DOTS);
         let widths = code.widths();
-        let barcode_width: u32 = widths.iter().map(|&w| w as u32 * bar_width).sum();
+        let units: u64 = widths.iter().map(|&w| w as u64).sum();
+        if units * bar_width as u64 > MAX_SYMBOL_DOTS {
+            return;
+        }
+        let barcode_width = units as u32 * bar_width;
 
         let ip = Interpretation::new(bar_width);
         let text_gap = line_gap(bar_width, print_interpretation_line_above, false);
@@ -1539,45 +1734,51 @@ impl PngRenderer {
         };
 
         let pad = text_width.saturating_sub(barcode_width) / 2;
-        let total_width = barcode_width + 2 * pad;
-        let total_height = height + text_area;
+        let total_width = barcode_width.saturating_add(2 * pad);
+        let total_height = height.saturating_add(text_area);
         let (bars_y, baseline) = match &gs1 {
             Some(line) => (line.bars_y, line.baseline),
             None if print_interpretation_line_above => (text_area, ip.digit_height),
             None => (0, height as f32 + text_gap + ip.digit_height),
         };
 
-        let mut temp_image = white_image(total_width.max(1), total_height.max(1));
+        let size = (total_width.max(1), total_height.max(1));
+        let bars = (pad, bars_y, barcode_width, height);
+        let Some(win) = self.bars_window(image.dimensions(), size, at, orientation, bars) else { return };
+        let mut temp_image = win.image();
 
         // Every row of bars is the same: draw the first, copy it down.
-        if height > 0 {
+        win.rows(&mut temp_image, bars_y..bars_y + height, |temp, row| {
             let mut x_pos = pad;
             for (i, &width) in widths.iter().enumerate() {
+                if x_pos >= win.x0 + win.w {
+                    break;
+                }
                 let pixel_width = width as u32 * bar_width;
                 if i % 2 == 0 {
-                    fill_area(&mut temp_image, (x_pos, x_pos + pixel_width), (bars_y, bars_y + 1), BLACK);
+                    win.fill(temp, (x_pos, x_pos + pixel_width), (row, row + 1), BLACK);
                 }
                 x_pos += pixel_width;
             }
-            repeat_row(&mut temp_image, bars_y, bars_y + 1..bars_y + height);
-        }
+        });
 
+        let (ox, oy) = win.offset();
         if let Some(line) = &gs1 {
             use ab_glyph::{Font, ScaleFont};
             let font = FontRef::try_from_slice(TRIUMVIRATE).expect("Error loading font");
             let scale = PxScale::from(line.em * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0));
             let top = baseline - font.as_scaled(scale).ascent();
-            let (x, y) = (line.x.round() as i32, top.round() as i32);
+            let (x, y) = (line.x.round() as i32 - ox, top.round() as i32 - oy);
             glyphs::draw_text(&mut temp_image, x, y, scale, &font, Some(TRIUMVIRATE), &code.text);
         } else if show_text {
             let text_x = pad as f32 + (barcode_width as f32 - text_width as f32) / 2.0;
-            ip.draw(&mut temp_image, &code.text, text_x, baseline);
+            ip.draw(&mut temp_image, &code.text, text_x, baseline, (ox, oy));
         }
 
-        self.place_bars(image, &temp_image, at, orientation, (pad, bars_y, barcode_width, height));
+        self.place_window(image, &temp_image, win, orientation);
     }
 
-    /// All 1D symbologies except Code 128, placed by their bars (see `place_bars`); the
+    /// All 1D symbologies except Code 128, placed by their bars (see `bars_window`); the
     /// interpretation line goes below, or above when requested. EAN/UPC guard bars extend
     /// into the digits (see `guarded_line`).
     #[allow(clippy::too_many_arguments)]
@@ -1595,7 +1796,14 @@ impl PngRenderer {
         line_above: bool,
     ) {
         let Some(symbol) = encode_linear(kind, data) else { return };
-        let module = module_width.max(1);
+        let module = module_width.clamp(1, MAX_DOTS);
+        let height = height.min(MAX_DOTS);
+        // ^BY ratio 2.0 to 3.0; anything below 1 draws as 1 (see `LinearSymbol::width_dots`).
+        let ratio = if ratio.is_finite() { ratio.clamp(1.0, 10.0) } else { 3.0 };
+        // A wide element is at most `ratio` modules per unit, so this bounds the width.
+        if symbol.units() as u64 * module as u64 * 10 > MAX_SYMBOL_DOTS {
+            return;
+        }
         let width = symbol.width_dots(module, ratio);
 
         // The UPC/EAN add-on keeps its digits close above the bars.
@@ -1650,39 +1858,42 @@ impl PngRenderer {
         let pad_l = (-left).ceil() as u32;
         let pad_r = (right - width as f32).ceil() as u32;
 
-        let total_w = (pad_l + width + pad_r).max(1);
+        let total_w = pad_l.saturating_add(width).saturating_add(pad_r).max(1);
         // Guard bars below a line printed above stick out under the others.
         let below = if line_above { guard_ext } else { 0 };
         let total_h = (height + text_area + below).max(1);
-        let mut temp = white_image(total_w, total_h);
+        let bars = (pad_l, bars_y, width, height);
+        let Some(win) = self.bars_window(image.dimensions(), (total_w, total_h), at, orientation, bars) else { return };
+        let mut temp = win.image();
 
         // Rows repeat: one row of all bars copied down `height` rows, then one of the guard
         // bars copied down over their extension.
-        let bars: Vec<_> = symbol.element_dots(module, ratio).collect();
-        let mut draw_row = |row: u32, rows: u32, guards_only: bool| {
-            if rows == 0 || row >= total_h {
-                return;
-            }
-            let mut x_pos = pad_l;
-            for (element, dots) in &bars {
-                if element.bar && (element.guard || !guards_only) {
-                    fill_area(&mut temp, (x_pos, x_pos + dots), (row, row + 1), BLACK);
+        let elements: Vec<_> = symbol.element_dots(module, ratio).collect();
+        let draw_rows = |temp: &mut RgbImage, rows: std::ops::Range<u32>, guards_only: bool| {
+            win.rows(temp, rows, |temp, row| {
+                let mut x_pos = pad_l;
+                for (element, dots) in &elements {
+                    if x_pos >= win.x0 + win.w {
+                        break;
+                    }
+                    if element.bar && (element.guard || !guards_only) {
+                        win.fill(temp, (x_pos, x_pos + dots), (row, row + 1), BLACK);
+                    }
+                    x_pos += dots;
                 }
-                x_pos += dots;
-            }
-            repeat_row(&mut temp, row, row + 1..row + rows);
+            })
         };
-        draw_row(bars_y, height, false);
-        draw_row(bars_y + height, guard_ext, true);
+        draw_rows(&mut temp, bars_y..bars_y + height, false);
+        draw_rows(&mut temp, bars_y + height..bars_y + height + guard_ext, true);
 
         if show_text {
             let baseline = if line_above { ip.digit_height } else { height as f32 + text_gap + ip.digit_height };
             for (text_x, text) in &segments {
-                ip.draw(&mut temp, text, pad_l as f32 + text_x, baseline);
+                ip.draw(&mut temp, text, pad_l as f32 + text_x, baseline, win.offset());
             }
         }
 
-        self.place_bars(image, &temp, at, orientation, (pad_l, bars_y, width, height));
+        self.place_window(image, &temp, win, orientation);
     }
 
     /// 2D symbol with `module_w` x `module_h` dot modules. Like the bars of a 1D symbol (and
@@ -1698,19 +1909,23 @@ impl PngRenderer {
         module_w: u32,
         module_h: u32,
     ) {
-        let (w, h) = (m.width * module_w, m.height * module_h);
-        if w == 0 || h == 0 {
+        let (module_w, module_h) = (module_w.min(MAX_DOTS), module_h.min(MAX_DOTS));
+        let (w, h) = (m.width as u64 * module_w as u64, m.height as u64 * module_h as u64);
+        if w == 0 || h == 0 || w > MAX_SYMBOL_DOTS || h > MAX_SYMBOL_DOTS {
             return;
         }
-        let mut temp = white_image(w, h);
+        let (w, h) = (w as u32, h as u32);
+        let Some(win) = self.bars_window(image.dimensions(), (w, h), at, orientation, (0, 0, w, h)) else { return };
+        let mut temp = win.image();
         for row in 0..m.height {
             let py = row * module_h;
-            for (c0, c1) in runs(m.width, |col| m.get(col, row)) {
-                fill_area(&mut temp, (c0 * module_w, c1 * module_w), (py, py + 1), BLACK);
-            }
-            repeat_row(&mut temp, py, py + 1..py + module_h);
+            win.rows(&mut temp, py..py + module_h, |temp, y| {
+                for (c0, c1) in runs(m.width, |col| m.get(col, row)) {
+                    win.fill(temp, (c0 * module_w, c1 * module_w), (y, y + 1), BLACK);
+                }
+            });
         }
-        self.place_bars(image, &temp, at, orientation, (0, 0, w, h));
+        self.place_window(image, &temp, win, orientation);
     }
 
     /// ^BQ: always upright; the orientation only moves it (see [`qr::top_left`]).
@@ -1719,22 +1934,30 @@ impl PngRenderer {
         mask: Option<u32>,
     ) {
         let Some(code) = qr::encode(data, mask) else { return };
-        let module = magnification.max(1);
+        let module = magnification.clamp(1, MAX_DOTS);
         let side = code.size * module;
         let (x, y) = qr::top_left(x, y, code.size, module, orientation, bottom, right);
         self.note_drawn(x as i64, y as i64, side, side);
+        // Rows and columns past the page are clipped (saturating at the u32 range).
         for row in 0..code.size {
-            let py = y + row * module;
+            let py = y.saturating_add(row * module);
+            if py >= image.height() {
+                break;
+            }
             for (c0, c1) in runs(code.size, |col| code.get(col, row)) {
-                fill_area(image, (x + c0 * module, x + c1 * module), (py, py + module), BLACK);
+                let (x0, x1) = (x.saturating_add(c0 * module), x.saturating_add(c1 * module));
+                fill_area(image, (x0, x1), (py, py.saturating_add(module)), BLACK);
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_box(&self, image: &mut RgbImage, x: u32, y: u32, width: u32, height: u32, thickness: u32, color: &LineColor, rounding: u32) {
-        // ZPL: width and height are never smaller than the border thickness.
-        let (width, height) = (width.max(thickness), height.max(thickness));
+        // ZPL: width and height are never smaller than the border thickness. Past the page
+        // nothing is drawn, so sizes are cut to what reaches its far edge: the border bands
+        // are filled clipped, whatever the box's size.
+        let thickness = thickness.min(MAX_DOTS);
+        let (width, height) = (width.max(thickness).min(u32::MAX - x), height.max(thickness).min(u32::MAX - y));
         self.note_drawn(x as i64, y as i64, width, height);
         let rgb_color = self.line_color_to_rgb(color);
         if rounding > 0 && thickness > 0 {
@@ -1807,14 +2030,16 @@ impl PngRenderer {
         self.note_drawn(x as i64, y as i64, width, height);
         let rgb_color = self.line_color_to_rgb(color);
         let (a, b) = (width as f64 / 2.0, height as f64 / 2.0);
+        // Only the dots on the page are visited.
+        let (x1, y1) = (x.saturating_add(width).min(image.width()), y.saturating_add(height).min(image.height()));
         let (cx, cy) = (x as f64 + a, y as f64 + b);
         let t = thickness as f64;
         let (ia, ib) = (a - t, b - t);
         let filled = ia <= 0.0 || ib <= 0.0;
 
-        for py in y..(y + height).min(image.height()) {
+        for py in y..y1 {
             let dy = py as f64 + 0.5 - cy;
-            for px in x..(x + width).min(image.width()) {
+            for px in x..x1 {
                 let dx = px as f64 + 0.5 - cx;
                 let outer = (dx / a).powi(2) + (dy / b).powi(2) <= 1.0;
                 if !outer {
@@ -1837,15 +2062,13 @@ impl PngRenderer {
         if thickness == 0 {
             return;
         }
-        self.note_drawn(x as i64, y as i64, width + thickness, height.max(1));
+        self.note_drawn(x as i64, y as i64, width.saturating_add(thickness), height.max(1));
         let rgb_color = self.line_color_to_rgb(color);
         let h = height.max(1) as f32;
         let slope = width as f32 / h;
-        for row in 0..height.max(1) {
+        // Rows past the bottom of the page are not visited.
+        for row in 0..height.max(1).min(image.height().saturating_sub(y)) {
             let py = y + row;
-            if py >= image.height() {
-                break;
-            }
             let dy = row as f32;
             let left = x as f32
                 + match direction {
@@ -1853,23 +2076,26 @@ impl PngRenderer {
                     DiagonalDirection::RightToLeft => width as f32 - dy * slope,
                 };
             let from = left.ceil().max(0.0) as u32;
-            fill_area(image, (from, from + thickness), (py, py + 1), rgb_color);
+            fill_area(image, (from, from.saturating_add(thickness)), (py, py + 1), rgb_color);
         }
     }
 
     /// 1-bit bitmap, MSB first; each source dot becomes `mag_x` x `mag_y` pixels.
     #[allow(clippy::too_many_arguments)]
     fn render_graphic_field(&self, image: &mut RgbImage, x: u32, y: u32, bytes_per_row: u32, data: &[u8], mag_x: u32, mag_y: u32) {
+        // ^XG magnifies 1 to 10 times (docs/commands/zpl/XG.md); larger values cost nothing
+        // here (the graphic is drawn straight onto the page, clipped), so are kept.
         let (mag_x, mag_y) = (mag_x.max(1), mag_y.max(1));
-        let width = bytes_per_row * 8;
-        let height = (data.len() as u32).checked_div(bytes_per_row).unwrap_or(0);
+        let height = data.len().checked_div(bytes_per_row as usize).unwrap_or(0);
 
-        if width == 0 || height == 0 {
+        if bytes_per_row == 0 || height == 0 {
             return;
         }
 
         if self.debug {
-            self.draw_debug_box(image, x, y, width * mag_x, height * mag_y, Rgb([0, 0, 255]));
+            let size = |n: u64, mag: u32| (n * mag as u64).min(u32::MAX as u64) as u32;
+            let (w, h) = (size(bytes_per_row as u64 * 8, mag_x), size(height as u64, mag_y));
+            self.draw_debug_box(image, x, y, w, h, Rgb([0, 0, 255]));
         }
 
         // Straight onto the page, a run of set bits at a time: only black is drawn, which is
@@ -1877,7 +2103,7 @@ impl PngRenderer {
         // the edge cannot overflow.
         let (page_w, page_h) = (image.width() as u64, image.height() as u64);
         let mut ink = [u64::MAX, u64::MAX, 0, 0];
-        for (row, row_bytes) in data.chunks(bytes_per_row as usize).take(height as usize).enumerate() {
+        for (row, row_bytes) in data.chunks(bytes_per_row as usize).take(height).enumerate() {
             let top = y as u64 + row as u64 * mag_y as u64;
             if top >= page_h {
                 break;
@@ -1910,14 +2136,14 @@ impl PngRenderer {
         let size = 10;
         // Draw horizontal line
         for dx in 0..size {
-            let px = x.saturating_sub(size / 2) + dx;
+            let px = x.saturating_sub(size / 2).saturating_add(dx);
             if px < image.width() && y < image.height() {
                 image.put_pixel(px, y, color);
             }
         }
         // Draw vertical line
         for dy in 0..size {
-            let py = y.saturating_sub(size / 2) + dy;
+            let py = y.saturating_sub(size / 2).saturating_add(dy);
             if x < image.width() && py < image.height() {
                 image.put_pixel(x, py, color);
             }
@@ -2056,7 +2282,7 @@ mod tests {
     #[test]
     fn graphic_field_magnification() {
         let gf = DrawInstruction::DrawGraphicField {
-            x: 0, y: 0, bytes_per_row: 1, data: vec![0x80], magnification_x: 3, magnification_y: 2,
+            x: 0, y: 0, bytes_per_row: 1, data: vec![0x80].into(), magnification_x: 3, magnification_y: 2,
         };
         let image = PngRenderer::new(10, 10).render(&[gf]);
         assert!(black(&image, 2, 1));
@@ -2158,6 +2384,127 @@ mod tests {
         assert_eq!(dashes("a\u{2013}-", true, false), "a\u{2212}\u{2212}");
         assert_eq!(dashes("a\u{2013}-", true, true), "a\u{2013}\u{2212}");
         assert_eq!(dashes("a\u{2013}-", false, true), "a\u{2013}-");
+    }
+
+    /// `zpl` rendered on its own page (^PW / ^LL).
+    fn render_zpl(zpl: &str) -> RgbImage {
+        let mut pages = zpl_state_manager::StateManager::new().process_pages(zpl_parser::Parser::new(zpl).parse().unwrap());
+        let page = pages.swap_remove(0);
+        PngRenderer::for_page(&page.setup, false).render(&page.instructions)
+    }
+
+    #[test]
+    fn pages_are_cut_to_the_largest_label() {
+        // ^PW60000^LL60000 would be 10.8 GB; 32000 dots each way and a 4096 x 32000 area.
+        assert_eq!(page_size(60000, 60000, (1, 1)), (32000, 4096));
+        assert_eq!(page_size(4096, 60000, (1, 1)), (4096, 32000));
+        assert_eq!(page_size(812, 1218, (1, 1)), (812, 1218));
+        // In printer dots after ^JMB / ^MU enlargement.
+        let (w, h) = page_size(60000, 60000, (3, 1));
+        assert!(w * 3 <= MAX_DOTS && (w as u64 * 3) * (h as u64 * 3) <= MAX_PAGE_PIXELS, "{w} x {h}");
+        assert_eq!(page_size(406, 609, (2, 1)), (406, 609));
+        let setup = PageSetup { width: 60000, height: 60000, ..PageSetup::default() };
+        let renderer = PngRenderer::for_page(&setup, false);
+        assert_eq!((renderer.width, renderer.height), (32000, 4096));
+    }
+
+    #[test]
+    fn oversized_fields_draw_only_what_is_on_the_page() {
+        // Each would ask for gigabytes (or wrap a u32) if drawn whole; on a 200 x 100 page
+        // they finish at once and ink the page where they cover it.
+        let cases = [
+            ("^FO0,0^A0N,32000,32000^FDH^FS", None),
+            ("^FO0,0^A0R,32000,32000^FDH^FS", None),
+            ("^FT0,20000^A0N,32000,1000^FDI^FS", Some((100, 50))),
+            ("^FO0,0^BY60000^BCN,100^FDAB^FS", Some((5, 5))),
+            ("^FO0,0^BY10^BCN,4000000000^FDAB^FS", Some((5, 90))),
+            ("^FO0,0^BY60000^B3N,N,32000^FDAB^FS", Some((5, 90))),
+            ("^FO0,0^BY60000^B7N,60000,5,5^FDAB^FS", Some((5, 5))),
+            ("^FO0,0^BXN,60000,200^FDAB^FS", Some((5, 5))),
+            ("^FO0,0^BQN,2,4000000000^FDQA,AB^FS", Some((5, 50))),
+            ("^FO0,0^BY60000^BRN,1,60000,1,60000^FD0101234567890^FS", None),
+            ("^FO0,0^BY60000^BZN,60000,N^FD12345^FS", Some((5, 90))),
+            // The state manager clamps ^XG magnification to 10: 2 rows of 8 dots become 80 x 20.
+            ("~DGR:A.GRF,2,1,FFFF^FO0,0^XGR:A.GRF,100000,100000^FS", Some((70, 15))),
+            ("^FO0,0^GB4294967295,4294967295,32000^FS", Some((199, 99))),
+        ];
+        for (field, ink) in cases {
+            let image = render_zpl(&format!("^XA^PW200^LL100{field}^XZ"));
+            assert_eq!(image.dimensions(), (200, 100), "{field}");
+            if let Some((x, y)) = ink {
+                assert!(black(&image, x, y), "{field}");
+            }
+        }
+        // Sizes at the end of the u32 range: clipped, nothing wraps.
+        let gd = DrawInstruction::DrawDiagonalLine {
+            x: 10, y: 10, width: u32::MAX, height: 100, thickness: u32::MAX, color: LineColor::Black,
+            direction: DiagonalDirection::LeftToRight,
+        };
+        let image = PngRenderer::new(200, 100).render(&[gd]);
+        assert!(black(&image, 100, 10) && !black(&image, 5, 10));
+        let ellipse = DrawInstruction::DrawEllipse { x: u32::MAX - 5, y: 0, width: u32::MAX, height: 10, thickness: 1, color: LineColor::Black };
+        PngRenderer::new(200, 100).render(&[ellipse]);
+        // Text and boxes past the u32 range of the page: nothing drawn, nothing wrapped.
+        let image = render_zpl("^XA^PW200^LL100^FO4294967000,4294967000^GB32000,32000,32000^FS^XZ");
+        assert!(image.pixels().all(|p| p[0] == 255));
+    }
+
+    #[test]
+    fn huge_boxes_are_filled_clipped() {
+        // 1000 x ^FO0,0^GB32000,32000,32000^FS, scaled down: each box a clipped fill.
+        let field = "^FO0,0^GB32000,32000,32000^FS".repeat(200);
+        let start = std::time::Instant::now();
+        let image = render_zpl(&format!("^XA^PW400^LL300{field}^XZ"));
+        assert!(image.pixels().all(|p| p[0] == 0));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // A frame still has its hole.
+        let image = render_zpl("^XA^PW100^LL100^FO10,10^GB80,80,5^FS^XZ");
+        assert!(black(&image, 10, 50) && black(&image, 14, 50) && !black(&image, 15, 50) && black(&image, 85, 50));
+    }
+
+    #[test]
+    fn text_cut_off_by_the_page_matches_the_whole_text() {
+        // Glyphs larger than the page are rasterized only where they are on it: the same
+        // pixels as drawn whole on a larger page.
+        for field in ["^FO20,10^A0N,1200,900^FDAg^FS", "^FO10,10^A0R,1300,1300^FDW^FS", "^FT450,190^A0I,1100^FDZ^FS"] {
+            let small = render_zpl(&format!("^XA^PW500^LL500{field}^XZ"));
+            let large = render_zpl(&format!("^XA^PW2000^LL2000{field}^XZ"));
+            let differ = (0..500).flat_map(|y| (0..500).map(move |x| (x, y))).filter(|&(x, y)| {
+                small.get_pixel(x, y)[0].abs_diff(large.get_pixel(x, y)[0]) > 1
+            });
+            assert_eq!(differ.count(), 0, "{field}");
+            assert!(small.pixels().any(|p| p[0] == 0), "{field}");
+        }
+    }
+
+    #[test]
+    fn fb_reads_escapes_left_to_right() {
+        let font = TextFont::new(FontName::Font0, None, 30, 30, 8);
+        // `\\&` is a backslash and an `&`, not a line break; `\\` prints one backslash.
+        assert_eq!(wrap_lines(&font, r"C:\\&D", 400, 0, true), vec![r"C:\&D"]);
+        assert_eq!(wrap_lines(&font, r"a\\b", 400, 0, true), vec![r"a\b"]);
+        assert_eq!(wrap_lines(&font, r"a\&b\\\&c", 400, 0, true), vec!["a", r"b\", "c"]);
+        // Rendered: one line, as wide as the same text without escapes.
+        let one = ink_box(r"^XA^FO10,10^FB400,3^A0N,30^FDC:\\&D^FS^XZ", (0, 0, 500, 200)).unwrap();
+        let plain = ink_box(r"^XA^FO10,10^A0N,30^FDC:\&D^FS^XZ", (0, 0, 500, 200)).unwrap();
+        assert_eq!(one, plain);
+        let a_b = ink_box(r"^XA^FO10,10^FB400,1^A0N,30^FDa\\b^FS^XZ", (0, 0, 500, 200)).unwrap();
+        assert_eq!(a_b, ink_box(r"^XA^FO10,10^A0N,30^FDa\b^FS^XZ", (0, 0, 500, 200)).unwrap());
+    }
+
+    #[test]
+    fn field_direction_applies_with_advanced_layout() {
+        // ^PA on: ^FPV still stacks the characters, ^FPR still runs backwards, the gap stays.
+        let area = (0, 0, 800, 600);
+        let classic = ink_box("^XA^FO50,50^FPV^A0N,30^FDABC^FS^XZ", area).unwrap();
+        let advanced = ink_box("^XA^PA0,0,1,0^FO50,50^FPV^A0N,30^FDABC^FS^XZ", area).unwrap();
+        assert!(advanced.3 - advanced.1 > 2 * (advanced.2 - advanced.0), "{advanced:?}");
+        assert_eq!(advanced, classic);
+        for fp in ["^FPR", "^FPH,20", "^FPR,10"] {
+            let classic = ink_box(&format!("^XA^FO300,50{fp}^A0N,30^FDABC^FS^XZ"), area);
+            let advanced = ink_box(&format!("^XA^PA0,0,1,0^FO300,50{fp}^A0N,30^FDABC^FS^XZ"), area);
+            assert_eq!(advanced, classic, "{fp}");
+        }
     }
 
     #[test]

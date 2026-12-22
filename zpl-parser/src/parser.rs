@@ -25,7 +25,16 @@ pub struct Parser<'a> {
     units: std::cell::Cell<char>,
     conversion: std::cell::Cell<(u32, u32)>,
     half_density: std::cell::Cell<bool>,
+    /// Bytes of graphic and font data decoded so far, and the most allowed for the whole
+    /// input ([`Parser::max_decoded_bytes`]).
+    decoded: std::cell::Cell<usize>,
+    max_decoded: usize,
 }
+
+/// Default for [`Parser::max_decoded_bytes`]: far above any real label (a full 4 x 6 inch
+/// page at 600 dpi is ~1 MB of bitmap, large CJK fonts some tens of MB), far below what
+/// compressed graphics could otherwise inflate to.
+pub const DEFAULT_MAX_DECODED_BYTES: usize = 64 << 20;
 
 /// ^FD / ^FV text without raw CR and LF: printers ignore line breaks in ZPL, and labels
 /// often end the data with one before ^FS.
@@ -68,7 +77,49 @@ impl<'a> Parser<'a> {
             units: std::cell::Cell::new('D'),
             conversion: std::cell::Cell::new((1, 1)),
             half_density: std::cell::Cell::new(false),
+            decoded: std::cell::Cell::new(0),
+            max_decoded: DEFAULT_MAX_DECODED_BYTES,
         }
+    }
+
+    /// Most bytes all graphics (^GF, ~DG, ~DY) and downloaded fonts (~DU, ~DT, ~DY) of the
+    /// input may decode to together, [`DEFAULT_MAX_DECODED_BYTES`] by default. Decoding
+    /// stops once the budget is used up, and parsing fails with
+    /// [`ParseError::DecodedDataTooLarge`].
+    pub fn max_decoded_bytes(mut self, bytes: usize) -> Self {
+        self.max_decoded = bytes;
+        self
+    }
+
+    /// Starts the decode budget with `bytes` already used, for one budget shared by several
+    /// inputs: pass what the inputs before this one decoded to ([`Parser::decoded_bytes`]).
+    pub fn decoded_bytes_used(self, bytes: usize) -> Self {
+        self.decoded.set(bytes);
+        self
+    }
+
+    /// Bytes of graphic and font data decoded so far, counting
+    /// [`Parser::decoded_bytes_used`].
+    pub fn decoded_bytes(&self) -> usize {
+        self.decoded.get()
+    }
+
+    /// `limit` (the most one graphic or font may decode to) cut to what the decode budget
+    /// has left, plus one byte so that going over it shows (see [`Parser::charge`]).
+    #[inline]
+    fn budget_limit(&self, limit: usize) -> usize {
+        limit.min(self.max_decoded.saturating_sub(self.decoded.get()).saturating_add(1))
+    }
+
+    /// Counts `data` against the decode budget: an error once the input has decoded to more.
+    #[inline]
+    fn charge(&self, data: Vec<u8>, span: Span) -> Result<Vec<u8>, ParseError> {
+        let total = self.decoded.get().saturating_add(data.len());
+        if total > self.max_decoded {
+            return Err(ParseError::DecodedDataTooLarge { limit: self.max_decoded, span });
+        }
+        self.decoded.set(total);
+        Ok(data)
     }
 
     /// Recomputes `unit_scale` after ^MU or ^JM. Physical units use the printer's dots/mm
@@ -153,15 +204,20 @@ impl<'a> Parser<'a> {
                 params,
                 span,
             } => {
-                // Printers skip a command with bad parameters instead of rejecting the label.
-                self.parse_command(prefix, name, &params, span).unwrap_or_else(|_| Command::Unknown {
-                    prefix: match prefix {
-                        CommandPrefix::Caret => CmdPrefix::Carot,
-                        CommandPrefix::Tilde => CmdPrefix::Tilde,
+                // Printers skip a command with bad parameters instead of rejecting the label;
+                // input that decodes past the budget is rejected as a whole.
+                match self.parse_command(prefix, name, &params, span) {
+                    Ok(command) => command,
+                    Err(e @ ParseError::DecodedDataTooLarge { .. }) => return Err(e),
+                    Err(_) => Command::Unknown {
+                        prefix: match prefix {
+                            CommandPrefix::Caret => CmdPrefix::Carot,
+                            CommandPrefix::Tilde => CmdPrefix::Tilde,
+                        },
+                        name: name.to_string(),
+                        params: params.iter().map(|s| s.to_string()).collect(),
                     },
-                    name: name.to_string(),
-                    params: params.iter().map(|s| s.to_string()).collect(),
-                })
+                }
             }
 
             Token::Unknown { content, .. } => Command::Unknown {
@@ -473,22 +529,24 @@ impl<'a> Parser<'a> {
 
         let binary_byte_count = self.parse_u32_param(params, 1, "b", span)?;
         let graphic_field_count = self.parse_u32_param(params, 2, "c", span)?;
-        let bytes_per_row = self.parse_u32_param(params, 3, "d", span)?;
+        let bytes_per_row = self.parse_u32_param(params, 3, "d", span)?.min(graphic::MAX_BYTES_PER_ROW);
 
         let data = if params.len() >= 5 {
             let raw = graphic::data_param(params, 4);
+            let limit = self.budget_limit(graphic::bitmap_limit(bytes_per_row as usize, graphic_field_count as usize));
 
             // Check for Z64 compression format (:Z64:data:checksum)
-            if raw.starts_with(":Z64:") || raw.starts_with(":B64:") {
-                self.decode_z64_data(&graphic::without_whitespace(&raw))?
+            let data = if raw.starts_with(":Z64:") || raw.starts_with(":B64:") {
+                self.decode_z64_data(&graphic::without_whitespace(&raw), limit)?
             } else {
                 match compression {
-                    CompressionType::Ascii => self.decode_hex_data(&raw, bytes_per_row, graphic_field_count),
+                    CompressionType::Ascii => self.decode_hex_data(&raw, bytes_per_row, limit),
                     // One character per byte (the tokenizer took exactly `b` of them).
                     CompressionType::Binary => raw.chars().map(|c| c as u32 as u8).collect(),
                     CompressionType::CompressedBinary => raw.as_bytes().to_vec(),
                 }
-            }
+            };
+            self.charge(data, span)?
         } else {
             Vec::new()
         };
@@ -502,13 +560,15 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Decodes ASCII hex graphic data (see [`graphic`]); `size_hint` is the declared total
-    /// byte count, used only to size the output.
-    fn decode_hex_data(&self, hex_str: &str, bytes_per_row: u32, size_hint: u32) -> Vec<u8> {
-        graphic::decode_ascii_hex(hex_str.as_bytes(), bytes_per_row as usize, size_hint as usize)
+    /// Decodes ASCII hex graphic data (see [`graphic`]) up to `limit` bytes
+    /// ([`graphic::bitmap_limit`]).
+    fn decode_hex_data(&self, hex_str: &str, bytes_per_row: u32, limit: usize) -> Vec<u8> {
+        graphic::decode_ascii_hex(hex_str.as_bytes(), bytes_per_row as usize, limit)
     }
 
-    fn decode_z64_data(&self, data: &str) -> Result<Vec<u8>, ParseError> {
+    /// Decodes `:Z64:` / `:B64:` data, keeping at most `limit` bytes: zlib inflates up to
+    /// ~1000x, so the decoder stops there rather than inflating everything.
+    fn decode_z64_data(&self, data: &str, limit: usize) -> Result<Vec<u8>, ParseError> {
         use base64::{Engine as _, engine::general_purpose};
 
         // Format is :Z64:base64data:checksum or :B64:base64data:checksum
@@ -540,20 +600,24 @@ impl<'a> Parser<'a> {
 
         // Decompress if Z64 (compressed), otherwise return as-is if B64 (uncompressed)
         if is_compressed {
-            self.decompress_lz77(&compressed_bytes)
+            self.decompress_lz77(&compressed_bytes, limit)
         } else {
-            Ok(compressed_bytes)
+            let mut bytes = compressed_bytes;
+            bytes.truncate(limit);
+            Ok(bytes)
         }
     }
 
-    fn decompress_lz77(&self, compressed: &[u8]) -> Result<Vec<u8>, ParseError> {
+    fn decompress_lz77(&self, compressed: &[u8], limit: usize) -> Result<Vec<u8>, ParseError> {
         use flate2::read::ZlibDecoder;
         use std::io::Read;
 
-        let mut decoder = ZlibDecoder::new(compressed);
-        let mut decompressed = Vec::new();
+        let decoder = ZlibDecoder::new(compressed);
+        // Bitmaps typically deflate 3-8x: reserve the declared size when that is plausible.
+        let mut decompressed = Vec::with_capacity(limit.min(compressed.len().saturating_mul(8)));
 
         decoder
+            .take(limit as u64)
             .read_to_end(&mut decompressed)
             .map_err(|e| ParseError::InvalidZ64Data {
                 message: format!("ZLIB decompression error: {}", e),

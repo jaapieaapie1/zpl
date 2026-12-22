@@ -65,7 +65,7 @@ Close the client when done (`client.close()` / `await client.aclose()`), or use 
 
 | Argument      | Default                 | Meaning                                                       |
 |---------------|-------------------------|---------------------------------------------------------------|
-| `api_key`     | `$CARETLY_API_KEY`      | Sent as `Authorization: Bearer`. Optional for self-hosted servers. |
+| `api_key`     | `$CARETLY_API_KEY`      | Sent as `Authorization: Bearer`. `""` sends none (self-hosted servers). |
 | `base_url`    | `https://caretly.dev`   | Server URL.                                                   |
 | `timeout`     | `30.0`                  | Seconds per request, an `httpx.Timeout`, or `None` for none.  |
 | `max_retries` | `2`                     | Retries for 429, 503 and connection errors.                   |

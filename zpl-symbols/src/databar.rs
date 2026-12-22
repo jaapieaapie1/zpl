@@ -816,9 +816,7 @@ fn parse_gs1(data: &str) -> Result<(Vec<u8>, String), SymbolError> {
             raw = &raw[1..];
         }
         reduced.extend_from_slice(raw);
-        while reduced.last() == Some(&FNC1) {
-            reduced.pop();
-        }
+        strip_trailing_fnc1(&mut reduced);
         // Best effort HRI.
         let mut i = 0;
         while i < reduced.len() {
@@ -842,6 +840,8 @@ fn parse_gs1(data: &str) -> Result<(Vec<u8>, String), SymbolError> {
             }
         }
     }
+    // Bracketed values may end in a literal GS too.
+    strip_trailing_fnc1(&mut reduced);
     if reduced.is_empty() {
         return Err(SymbolError::InvalidLength(0));
     }
@@ -852,6 +852,13 @@ fn parse_gs1(data: &str) -> Result<(Vec<u8>, String), SymbolError> {
         return Err(SymbolError::InvalidCharacter(c as char));
     }
     Ok((reduced, hri))
+}
+
+/// Drop FNC1s at the end of a reduced GS1 string: there they only terminate the data.
+fn strip_trailing_fnc1(s: &mut Vec<u8>) {
+    while s.last() == Some(&FNC1) {
+        s.pop();
+    }
 }
 
 struct Bits {
@@ -926,6 +933,9 @@ fn general_field(f: &[u8], bits: &mut Bits) -> (u8, Option<u8>) {
                         bits.push(11 * digit_val(c) + digit_val(f[i + 1]) + 8, 7);
                         i += 2;
                     }
+                } else if c == FNC1 {
+                    // A final FNC1 only terminates the data: nothing to encode.
+                    i += 1;
                 } else if t != GF_NUMERIC {
                     bits.push(0, 4);
                     mode = GF_ALNUM;
@@ -1897,5 +1907,23 @@ mod tests {
             }
         }
         std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn expanded_trailing_fnc1() {
+        for (with, without) in [
+            ("(10)12\u{1D}", "(10)12"),
+            ("(10)12\u{1D}\u{1D}", "(10)12"),
+            ("(10)ABC\u{1D}", "(10)ABC"),
+            ("1012\u{1D}", "1012"),
+        ] {
+            assert_eq!(
+                encode(DataBarKind::Expanded, with, 22).unwrap().symbol,
+                encode(DataBarKind::Expanded, without, 22).unwrap().symbol,
+                "{with:?}"
+            );
+        }
+        let mut bits = Bits { v: Vec::new() };
+        assert_eq!(general_field(&[b'1', b'2', FNC1], &mut bits).1, None);
     }
 }

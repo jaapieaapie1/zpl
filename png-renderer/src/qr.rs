@@ -24,11 +24,13 @@ pub const DEFAULT_MASK: u8 = 7;
 /// its right edge is 3 modules left of it.
 pub fn top_left(x: u32, y: u32, size: u32, module: u32, orientation: Orientation, bottom: bool, right: bool) -> (u32, u32) {
     const BAND: u32 = 10;
-    let x = if right { x.saturating_sub((size + 3) * module) } else { x };
+    // Saturating: an origin or module size near the u32 range cannot wrap around the page.
+    let side = (size + 3).saturating_mul(module);
+    let x = if right { x.saturating_sub(side) } else { x };
     match (bottom, orientation) {
-        (true, _) => (x, y.saturating_sub((size + 3) * module)),
-        (false, Orientation::Normal) => (x, y + BAND),
-        (false, Orientation::Rotated270) => (x + BAND, y),
+        (true, _) => (x, y.saturating_sub(side)),
+        (false, Orientation::Normal) => (x, y.saturating_add(BAND)),
+        (false, Orientation::Rotated270) => (x.saturating_add(BAND), y),
         (false, _) => (x, y),
     }
 }

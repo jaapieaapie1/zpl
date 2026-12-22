@@ -16,7 +16,11 @@ svg-renderer = { path = "../svg-renderer" }
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 http-body-util = "0.1"
-tower-http = { version = "0.6", features = ["fs", "decompression-gzip", "decompression-deflate", "map-request-body", "set-header"] }
+# The accept loop (server.rs): axum::serve sets no header read timeout.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["server", "http1", "tokio"] }
+tower-service = "0.3"
+tower-http = { version = "0.6", features = ["fs", "decompression-gzip", "decompression-deflate", "map-request-body", "set-header", "timeout"] }
 # API keys and usage (zpl-console).
 base64 = "0.22"
 blake3 = "1"
@@ -45,6 +49,7 @@ libc = "0.2"
 [dev-dependencies]
 flate2 = "1.0"
 futures-util = "0.3"
+tokio = { version = "1", features = ["test-util"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

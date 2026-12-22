@@ -5,7 +5,13 @@
 //!   verified offline; the console is never asked per request.
 //! - Every 30 s the revocation list is fetched from `ZPL_CONSOLE_INTERNAL_URL` with
 //!   `ZPL_CONSOLE_TOKEN`: revoked keys get 401, live keys of suspended organisations 402.
-//!   When the console is unreachable the last list stays in force.
+//!   When the console is unreachable the last list stays in force. At startup the server
+//!   waits for the first fetch before it accepts requests, at most [`FIRST_FETCH_WAIT`]
+//!   (see [`BillingSetup::first_revocations`]), so a pod normally starts with the list in
+//!   force. If that fetch fails (a new pod while the console is down), it starts anyway:
+//!   requests are served, as availability comes first, but not billed until a list loads:
+//!   no usage is recorded for them and `X-Labels-Billed` is 0, since a revoked key may be
+//!   among them.
 //! - Rendered requests are added up per key and format in memory and published to the
 //!   `zpl.usage` exchange on `ZPL_AMQP_URL` once per window (`ZPL_USAGE_WINDOW_MS`,
 //!   default 1000), one message per key and format, see [`crate::usage`]. The response
@@ -17,6 +23,7 @@
 //! `ZPL_CONSOLE_URL` is the console's public address, named in error messages.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -29,6 +36,11 @@ use crate::rate_limit::{Decision, RateLimiter, DEFAULT_BURST, DEFAULT_PER_SECOND
 use crate::usage::{Publisher, Usage, DEFAULT_WINDOW};
 
 const REVOCATION_INTERVAL: Duration = Duration::from_secs(30);
+/// HTTP timeout of a revocation list fetch.
+pub const REVOCATION_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest startup waits for the first revocation list: the fetch's timeout, and a little
+/// for the client to start.
+pub const FIRST_FETCH_WAIT: Duration = Duration::from_secs(11);
 /// Verified keys remembered, so a caller's next request skips the signature check.
 const VERIFIED_CAPACITY: usize = 4096;
 /// Namespace for request ids derived from `Idempotency-Key` and the request's content,
@@ -41,9 +53,45 @@ pub struct Billing {
     /// only ever verifies one way, so only `exp` needs checking again.
     verified: RwLock<HashMap<blake3::Hash, Claims>>,
     revoked: RwLock<Revoked>,
+    /// Whether a revocation list is in force. False from startup until the console's first
+    /// list loads, when the console is configured: meanwhile requests are not billed.
+    revocations_loaded: AtomicBool,
     usage: Option<Arc<Usage>>,
     rate_limit: Option<RateLimiter>,
     console_url: String,
+}
+
+/// What [`Billing::from_env`] starts.
+pub struct BillingSetup {
+    pub billing: Arc<Billing>,
+    /// Publishes usage to RabbitMQ; finish it at shutdown.
+    pub publisher: Option<Publisher>,
+    /// Resolves once the first revocation list fetch is done (`true`: it loaded); `None`
+    /// without a console. See [`wait_for_first_revocations`].
+    pub first_revocations: Option<tokio::sync::oneshot::Receiver<bool>>,
+}
+
+/// Waits for the first revocation list fetch, at most `max_wait`; whether a list loaded.
+/// Never fails startup: without a list, requests are served unbilled until one loads.
+pub async fn wait_for_first_revocations(first: tokio::sync::oneshot::Receiver<bool>, max_wait: Duration) -> bool {
+    match tokio::time::timeout(max_wait, first).await {
+        Ok(Ok(true)) => {
+            tracing::info!("revocation list loaded");
+            true
+        }
+        Ok(Ok(false) | Err(_)) => {
+            tracing::warn!("no revocation list at startup: serving requests without billing them until one loads");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                "the revocation list did not load within {} s of startup: serving requests without billing them \
+                 until one loads",
+                max_wait.as_secs()
+            );
+            false
+        }
+    }
 }
 
 #[derive(Default)]
@@ -74,8 +122,9 @@ fn var(name: &str) -> Option<String> {
 impl Billing {
     /// From the environment; `None` when `ZPL_KEYS_PUBLIC_KEYS` is unset (no API keys,
     /// as for local use). Starts the revocation and usage tasks; the server finishes the
-    /// usage publisher (when there is one) at shutdown to publish what is left.
-    pub fn from_env() -> Result<Option<(Arc<Billing>, Option<Publisher>)>, String> {
+    /// usage publisher (when there is one) at shutdown to publish what is left, and waits
+    /// for [`BillingSetup::first_revocations`] before it accepts requests.
+    pub fn from_env() -> Result<Option<BillingSetup>, String> {
         let Some(keys) = var("ZPL_KEYS_PUBLIC_KEYS") else { return Ok(None) };
         let verifier = Verifier::from_config(&keys).map_err(|e| format!("ZPL_KEYS_PUBLIC_KEYS: {e}"))?;
         let console_url = var("ZPL_CONSOLE_URL").unwrap_or_else(|| "https://caretly.dev/console".into());
@@ -104,14 +153,30 @@ impl Billing {
                 (None, None)
             }
         };
-        let billing = Arc::new(Billing { verifier, verified: RwLock::default(), revoked: RwLock::default(), usage, rate_limit, console_url });
-        match (var("ZPL_CONSOLE_INTERNAL_URL"), var("ZPL_CONSOLE_TOKEN")) {
-            (Some(url), Some(token)) => {
-                tokio::spawn(poll_revocations(Arc::downgrade(&billing), url, token));
+        let billing = Arc::new(Billing::new(verifier, usage, rate_limit, console_url));
+        let first_revocations = match (var("ZPL_CONSOLE_INTERNAL_URL"), var("ZPL_CONSOLE_TOKEN")) {
+            (Some(url), Some(token)) => Some(billing.poll_revocations(url, token, REVOCATION_FETCH_TIMEOUT)),
+            _ => {
+                tracing::warn!("ZPL_CONSOLE_INTERNAL_URL / ZPL_CONSOLE_TOKEN not set: revoked keys keep working");
+                None
             }
-            _ => tracing::warn!("ZPL_CONSOLE_INTERNAL_URL / ZPL_CONSOLE_TOKEN not set: revoked keys keep working"),
-        }
-        Ok(Some((billing, publisher)))
+        };
+        Ok(Some(BillingSetup { billing, publisher, first_revocations }))
+    }
+
+    /// Polls the console's revocation list at `url` every [`REVOCATION_INTERVAL`], each
+    /// fetch timing out after `fetch_timeout`; requests are not billed until a list has
+    /// loaded. The receiver resolves when the first fetch is done: `true` if it loaded.
+    pub fn poll_revocations(
+        self: &Arc<Self>,
+        url: String,
+        token: String,
+        fetch_timeout: Duration,
+    ) -> tokio::sync::oneshot::Receiver<bool> {
+        self.await_revocations();
+        let (first, first_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(poll_revocations(Arc::downgrade(self), url, token, fetch_timeout, first));
+        first_rx
     }
 
     /// For tests: keys only, no console or RabbitMQ, the default rate limit.
@@ -125,8 +190,31 @@ impl Billing {
         usage: Option<Arc<Usage>>,
         rate_limit: Option<RateLimiter>,
     ) -> Arc<Billing> {
-        let console_url = "https://console.test".into();
-        Arc::new(Billing { verifier, verified: RwLock::default(), revoked: RwLock::default(), usage, rate_limit, console_url })
+        Arc::new(Billing::new(verifier, usage, rate_limit, "https://console.test".into()))
+    }
+
+    fn new(verifier: Verifier, usage: Option<Arc<Usage>>, rate_limit: Option<RateLimiter>, console_url: String) -> Billing {
+        Billing {
+            verifier,
+            verified: RwLock::default(),
+            revoked: RwLock::default(),
+            revocations_loaded: AtomicBool::new(true),
+            usage,
+            rate_limit,
+            console_url,
+        }
+    }
+
+    /// Marks the revocation list as unknown until [`set_revocations`](Self::set_revocations)
+    /// first runs: requests are served but not billed meanwhile. Called when the console is
+    /// polled; without a console, there is no list to wait for and requests are billed.
+    pub fn await_revocations(&self) {
+        self.revocations_loaded.store(false, Ordering::Release);
+    }
+
+    /// Whether a revocation list is in force (one atomic load).
+    pub fn revocations_loaded(&self) -> bool {
+        self.revocations_loaded.load(Ordering::Acquire)
     }
 
     /// Takes one request from the caller's rate limit. Gives the `RateLimit-Limit` and
@@ -161,6 +249,7 @@ impl Billing {
             orgs: list.suspended_orgs.iter().copied().collect(),
         };
         *self.revoked.write().expect("revocation lock") = revoked;
+        self.revocations_loaded.store(true, Ordering::Release);
     }
 
     /// The caller's key, or the error response to send instead.
@@ -225,17 +314,20 @@ impl Billing {
         Ok(claims)
     }
 
-    /// Reports a rendered request; returns the `X-Labels-Billed` value (0 for test keys).
+    /// Reports a rendered request; returns the `X-Labels-Billed` value (0 for test keys,
+    /// and 0 with nothing recorded while no revocation list has loaded yet).
     /// `fingerprint` hashes the rendered content and settings; with an `Idempotency-Key`
     /// it goes into the request id, so reusing the key for other labels is billed again.
     /// Only adds to the usage in memory: never waits.
     pub fn record(&self, caller: &Caller, labels: usize, format: &'static str, fingerprint: Option<&blake3::Hash>) -> usize {
+        if !self.revocations_loaded() {
+            return 0;
+        }
         let labels = labels.min(u32::MAX as usize);
         if let Some(usage) = &self.usage {
             let idempotent = match (&caller.idempotency_key, fingerprint) {
                 (Some(key), Some(fingerprint)) => {
-                    let name = format!("{}:{key}:{}", caller.key_id, fingerprint.to_hex());
-                    Some((Uuid::new_v5(&IDEMPOTENCY_NAMESPACE, name.as_bytes()), key.clone()))
+                    Some((request_id(caller, key, fingerprint), key.clone()))
                 }
                 _ => None,
             };
@@ -251,6 +343,19 @@ impl Billing {
         }
         if caller.is_test() { 0 } else { labels }
     }
+}
+
+/// The request id of a request with an `Idempotency-Key`: the same for a retry, different
+/// for another key, environment (a free, watermarked test render must not stand for a
+/// billed live one) or content (`fingerprint`, which covers the watermark too).
+fn request_id(caller: &Caller, idempotency_key: &str, fingerprint: &blake3::Hash) -> Uuid {
+    let env = match caller.env {
+        KeyEnv::Live => "live",
+        KeyEnv::Test => "test",
+    };
+    let watermark = u8::from(caller.is_test());
+    let name = format!("{}:{env}:{watermark}:{idempotency_key}:{}", caller.key_id, fingerprint.to_hex());
+    Uuid::new_v5(&IDEMPOTENCY_NAMESPACE, name.as_bytes())
 }
 
 /// `Authorization: Bearer <key>` (scheme case-insensitive) or `X-API-Key: <key>`.
@@ -270,12 +375,22 @@ fn unauthorized(message: String) -> Response {
     response
 }
 
-async fn poll_revocations(billing: std::sync::Weak<Billing>, url: String, token: String) {
+async fn poll_revocations(
+    billing: std::sync::Weak<Billing>,
+    url: String,
+    token: String,
+    fetch_timeout: Duration,
+    first: tokio::sync::oneshot::Sender<bool>,
+) {
     let url = format!("{}/internal/revocations", url.trim_end_matches('/'));
-    let http = match reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
+    let http = match reqwest::Client::builder().timeout(fetch_timeout).build() {
         Ok(http) => http,
-        Err(e) => return tracing::error!("revocation client: {e}"),
+        Err(e) => {
+            let _ = first.send(false);
+            return tracing::error!("revocation client: {e}");
+        }
     };
+    let mut first = Some(first);
     let mut tick = tokio::time::interval(REVOCATION_INTERVAL);
     let mut failing = false;
     loop {
@@ -295,10 +410,20 @@ async fn poll_revocations(billing: std::sync::Weak<Billing>, url: String, token:
                 }
             }
             Err(e) if !failing => {
-                tracing::warn!("fetching revocations failed, keeping the last list: {e}");
+                if billing.revocations_loaded() {
+                    tracing::warn!("fetching revocations failed, keeping the last list: {e}");
+                } else {
+                    tracing::warn!(
+                        "fetching revocations failed and no list has loaded yet: serving requests without billing \
+                         them until one does: {e}"
+                    );
+                }
                 failing = true;
             }
             Err(_) => {}
+        }
+        if let Some(first) = first.take() {
+            let _ = first.send(billing.revocations_loaded());
         }
     }
 }
@@ -318,6 +443,34 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("x-api-key", HeaderValue::from_static("zpl_live_y"));
         assert_eq!(api_key(&h), Some("zpl_live_y"));
+    }
+
+    fn caller(env: KeyEnv) -> Caller {
+        Caller { key_id: Uuid::from_u128(0xb), org_id: Uuid::from_u128(0xa), env, idempotency_key: Some("k".into()) }
+    }
+
+    #[test]
+    fn request_ids_differ_by_env() {
+        let fingerprint = blake3::hash(b"label");
+        let live = request_id(&caller(KeyEnv::Live), "k", &fingerprint);
+        assert_eq!(live, request_id(&caller(KeyEnv::Live), "k", &fingerprint), "a retry keeps its id");
+        assert_ne!(live, request_id(&caller(KeyEnv::Test), "k", &fingerprint));
+        assert_ne!(live, request_id(&caller(KeyEnv::Live), "k2", &fingerprint));
+    }
+
+    #[test]
+    fn unbilled_until_revocations_load() {
+        use crate::console::tests::KEYS;
+        let usage = Usage::new();
+        let billing = Billing::with_verifier(Verifier::from_config(KEYS).unwrap(), Some(usage.clone()));
+        assert!(billing.revocations_loaded(), "without a console there is nothing to wait for");
+        billing.await_revocations();
+        let live = caller(KeyEnv::Live);
+        assert_eq!(billing.record(&live, 3, "pdf", None), 0);
+        assert!(usage.is_empty(), "nothing recorded while revocations are unknown");
+        billing.set_revocations(&RevocationList::default());
+        assert_eq!(billing.record(&live, 3, "pdf", None), 3);
+        assert!(!usage.is_empty());
     }
 
     #[test]

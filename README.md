@@ -1,6 +1,6 @@
 # ZPL to PDF
 
-Render ZPL labels to PDF or PNG. This is the engine behind [Caretly](https://caretly.dev),
+Render ZPL labels to PDF, PNG or SVG. This is the engine behind [Caretly](https://caretly.dev),
 a hosted API for rendering ZPL. You can use the hosted API, run the server yourself, or
 use the CLI and Rust libraries directly.
 
@@ -61,11 +61,13 @@ cargo install --path cli
 ```
 
 The CLI reads ZPL from stdin and writes to the given file. The extension picks the
-format (`.pdf` or `.png`, default `output.png`):
+format (`.pdf`, `.png` or `.svg`, default `output.png`). A PDF holds every label; PNG
+and SVG write one file per label (`label.svg`, `label-2.svg`, ...):
 
 ```sh
 zpl-cli label.pdf < label.zpl
 zpl-cli label.png --dpmm 12 < label.zpl
+zpl-cli label.svg < label.zpl
 ```
 
 Flags:
@@ -112,13 +114,16 @@ curl --data-binary @label.zpl 'http://localhost:3000/render?format=pdf' -o label
 # Page 2 as a PNG at 12 dpmm
 curl --data-binary @label.zpl 'http://localhost:3000/render?format=png&page=2&dpmm=12' -o label.png
 
+# Page 1 as an SVG
+curl --data-binary @label.zpl 'http://localhost:3000/render?format=svg' -o label.svg
+
 # Several files in one PDF, each from a fresh printer state
 curl -F file=@a.zpl -F file=@b.zpl 'http://localhost:3000/render?format=pdf' -o labels.pdf
 ```
 
-- `format` – `pdf` (default) or `png`. Every label (`^XA…^XZ`, times its `^PQ` copies)
-  is a page; a PDF holds them all, a PNG shows one.
-- `page` – the page to render as PNG, 1-based (default 1).
+- `format` – `pdf` (default), `png` or `svg`. Every label (`^XA…^XZ`, times its `^PQ`
+  copies) is a page; a PDF holds them all, a PNG or SVG shows one.
+- `page` – the page to render as PNG or SVG, 1-based (default 1).
 - `dpmm` – 6, 8, 12 or 24 (default 8).
 - `timings` – add a `Server-Timing` header.
 - Bodies may be sent with `Content-Encoding: gzip` or `deflate`; the decompressed request
@@ -136,12 +141,19 @@ curl -F file=@a.zpl -F file=@b.zpl 'http://localhost:3000/render?format=pdf' -o 
 | `ZPL_RENDER_CONCURRENCY`    | CPUs available     | Renders running at once                                   |
 | `ZPL_RENDER_QUEUE`          | 4 per render slot  | Requests that may wait; beyond that `/render` returns 503 |
 | `ZPL_RENDER_MAX_WAIT_MS`    | `5000`             | Longest wait before a 503                                 |
+| `RUST_LOG`                  | `warn,zpl_server=info,zpl_http_api=info` | Log filter for stdout (and OpenTelemetry logs) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset            | OpenTelemetry collector (OTLP over HTTP, e.g. `http://collector:4318`) for traces and logs; unset exports nothing |
 
 API keys, rate limiting and usage reporting (`ZPL_KEYS_PUBLIC_KEYS`,
 `ZPL_RATE_LIMIT_*`, `ZPL_CONSOLE_*`, `ZPL_AMQP_URL`) are for running alongside
 [zpl-console](https://github.com/jaapieaapie1/zpl-console), as caretly.dev does; see
 [`http-api/src/billing.rs`](http-api/src/billing.rs). Leave them unset for a private
 server.
+
+With `OTEL_EXPORTER_OTLP_ENDPOINT` set, the standard `OTEL_*` variables apply as well
+(`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_TRACES_SAMPLER` and
+`OTEL_TRACES_SAMPLER_ARG`, `OTEL_EXPORTER_OTLP_HEADERS`, …); see
+[`http-api/src/telemetry.rs`](http-api/src/telemetry.rs).
 
 ## Structure
 
@@ -153,7 +165,8 @@ server.
 | [`zpl-symbols`](zpl-symbols)             | Renderer-agnostic barcode symbol encoders                       |
 | [`pdf-renderer`](pdf-renderer)           | Vector PDF renderer                                             |
 | [`png-renderer`](png-renderer)           | Raster PNG renderer                                             |
-| [`cli`](cli)                             | `zpl-cli`, ZPL to PDF/PNG from the command line                 |
+| [`svg-renderer`](svg-renderer)           | Vector SVG renderer, one SVG per label                          |
+| [`cli`](cli)                             | `zpl-cli`, ZPL to PDF/PNG/SVG from the command line             |
 | [`http-api`](http-api)                   | `zpl-server`, the REST and gRPC API                             |
 | [`zpl-wasm`](zpl-wasm)                   | WebAssembly bindings and the `/playground` editor               |
 | [`zpl-anonymize`](zpl-anonymize)         | Replaces field data with random characters, for bug reports     |
@@ -170,7 +183,7 @@ Every library of the core renderer is part of a pipeline:
 - tokenizer
 - parser
 - state manager
-- renderer (PDF or PNG)
+- renderer (PDF, PNG or SVG)
 
 Each step in this pipeline may depend on the one before it, but must not expose anything
 of the previous step to the next step.

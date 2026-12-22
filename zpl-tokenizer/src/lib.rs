@@ -220,26 +220,53 @@ impl<'a> Tokenizer<'a> {
         Token::Command { prefix, name, params, span: Span { start, end: self.position } }
     }
 
-    /// ^GFB,b,...: binary data is exactly `b` bytes after the fourth delimiter, and may hold
-    /// any byte, prefixes and delimiters included. The input is one character per byte
-    /// (Latin-1), so `b` bytes are `b` characters. `None` (other compressions, Z64/B64 data or
-    /// a bad byte count) leaves the command to [`Tokenizer::raw_command`].
-    fn binary_graphic(&mut self, prefix: CommandPrefix, name: &'a str, start: usize) -> Option<Token<'a>> {
+    /// Length of the parameter at the start of `s`: up to the delimiter, or `None` when a
+    /// command prefix or the end of input comes first. Parameters before binary data are
+    /// short, so this never looks far.
+    #[inline]
+    fn field_len(&self, s: &str) -> Option<usize> {
+        let i = s.find([self.delimiter, self.caret, self.tilde])?;
+        s[i..].starts_with(self.delimiter).then_some(i)
+    }
+
+    /// Commands with binary data (^GFB,b,c,d,data and ~DYd:f,B,x,t,w,data): `leading`
+    /// parameters, the one at `format` being `B`, and then exactly as many bytes of data as
+    /// the one at `count` says, which may hold any byte, prefixes and delimiters included.
+    /// The input is one character per byte (Latin-1), so that many bytes are that many
+    /// characters. `None` (other formats, Z64/B64 data or a bad byte count) leaves the
+    /// command to [`Tokenizer::raw_command`].
+    ///
+    /// Parameters are read one at a time, the format first, and never past the next prefix:
+    /// a run of `^GF` without delimiters stays linear.
+    fn binary_command(
+        &mut self,
+        prefix: CommandPrefix,
+        name: &'a str,
+        start: usize,
+        leading: usize,
+        format: usize,
+        count: usize,
+    ) -> Option<Token<'a>> {
+        debug_assert!(leading <= 5 && format < leading && count < leading);
         let rest = &self.input[self.position..];
-        let mut fields = rest.splitn(5, self.delimiter);
-        let leading: [&'a str; 4] = [fields.next()?, fields.next()?, fields.next()?, fields.next()?];
-        let data = fields.next()?;
-        if leading.iter().any(|f| f.contains([self.caret, self.tilde]))
-            || !leading[0].trim().eq_ignore_ascii_case("B")
-            || data.starts_with(":Z64:")
-            || data.starts_with(":B64:")
-        {
+        let mut fields: [&'a str; 5] = [""; 5];
+        let mut offset = 0;
+        for (i, field) in fields.iter_mut().enumerate().take(leading) {
+            let len = self.field_len(&rest[offset..])?;
+            *field = rest[offset..offset + len].trim();
+            offset += len + self.delimiter.len_utf8();
+            if i == format && !field.eq_ignore_ascii_case("B") {
+                return None;
+            }
+        }
+        let data = &rest[offset..];
+        if data.starts_with(":Z64:") || data.starts_with(":B64:") {
             return None;
         }
-        let count: usize = leading[1].trim().parse().ok()?;
+        let count: usize = fields[count].parse().ok()?;
         let len = data.char_indices().nth(count).map_or(data.len(), |(i, _)| i);
-        self.position += rest.len() - data.len() + len;
-        let mut params: Vec<&'a str> = leading.iter().map(|f| f.trim()).collect();
+        self.position += offset + len;
+        let mut params: Vec<&'a str> = fields[..leading].to_vec();
         params.push(&data[..len]);
         Some(Token::Command { prefix, name, params, span: Span { start, end: self.position } })
     }
@@ -345,12 +372,16 @@ impl<'a> Tokenizer<'a> {
 
             // Bitmap data may be wrapped over several lines: take everything up to the next
             // command and split off only the leading parameters.
-            (CommandPrefix::Caret, "GF") => match self.binary_graphic(prefix, name, start) {
+            (CommandPrefix::Caret, "GF") => match self.binary_command(prefix, name, start, 4, 0, 1) {
                 Some(token) => token,
                 None => self.raw_command(prefix, name, start, 4),
             },
             (CommandPrefix::Tilde, "DG") => self.raw_command(prefix, name, start, 3),
-            (CommandPrefix::Tilde, "DY") => self.raw_command(prefix, name, start, 5),
+            // ~DYd:f,b,x,t,w,data: format `b` B is binary, `t` bytes long.
+            (CommandPrefix::Tilde, "DY") => match self.binary_command(prefix, name, start, 5, 1, 3) {
+                Some(token) => token,
+                None => self.raw_command(prefix, name, start, 5),
+            },
             (CommandPrefix::Tilde, "DU" | "DT") => self.raw_command(prefix, name, start, 2),
 
             _ => {
@@ -823,5 +854,47 @@ mod tests {
                 assert_eq!(find_either(&haystack, b'^', b'~'), (at < len).then_some(at));
             }
         }
+    }
+
+    fn command_params(input: &str) -> Vec<(&str, Vec<&str>)> {
+        Tokenizer::new(input)
+            .filter_map(|t| match t {
+                Token::Command { name, params, .. } => Some((name, params)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn binary_graphic_takes_the_declared_bytes() {
+        let tokens = command_params("^GFB,4,4,1,^~,\u{e9}^FS");
+        assert_eq!(tokens, [("GF", vec!["B", "4", "4", "1", "^~,\u{e9}"])]);
+        // Not binary: data up to the next prefix.
+        assert_eq!(command_params("^GFA,1,1,1,FF^FS"), [("GF", vec!["A", "1", "1", "1", "FF"])]);
+    }
+
+    #[test]
+    fn download_object_binary_takes_the_declared_bytes() {
+        // ~DYd:f,b,x,t,w,data with format B: prefixes, delimiters and bytes >= 0x80 are data.
+        let tokens = command_params("~DYR:LOGO,B,G,5,1,^~,\u{80}\u{ff}^XA^XZ");
+        assert_eq!(tokens[0], ("DY", vec!["R:LOGO", "B", "G", "5", "1", "^~,\u{80}\u{ff}"]));
+        assert_eq!(tokens.len(), 1);
+        // Format A: up to the next prefix, as before.
+        let tokens = command_params("~DYR:LOGO,A,G,2,1,FFFF^XA");
+        assert_eq!(tokens[0], ("DY", vec!["R:LOGO", "A", "G", "2", "1", "FFFF"]));
+        // Z64 data is text: up to the next prefix.
+        let tokens = command_params("~DYR:LOGO,B,G,2,1,:Z64:eJw=:0000^XA");
+        assert_eq!(tokens[0].1[5], ":Z64:eJw=:0000");
+    }
+
+    #[test]
+    fn graphic_commands_without_delimiters_stay_linear() {
+        // Each ^GF used to split the whole rest of the input looking for its parameters.
+        let input = "^GF".repeat(200_000);
+        let start = std::time::Instant::now();
+        assert_eq!(Tokenizer::new(&input).count(), 200_000);
+        let input = "~DY".repeat(200_000);
+        assert_eq!(Tokenizer::new(&input).count(), 200_000);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
     }
 }

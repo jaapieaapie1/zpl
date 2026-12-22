@@ -13,9 +13,11 @@ package zpl.v1;
 // Errors:
 //   UNAUTHENTICATED     no key, or an invalid, expired or revoked one
 //   PERMISSION_DENIED   live key of an account whose billing is not active
-//   RESOURCE_EXHAUSTED  over the key's rate limit; `retry-after` metadata in seconds
+//   RESOURCE_EXHAUSTED  over the key's rate limit, or too much request data in flight from
+//                       one client; `retry-after` metadata in seconds
 //   UNAVAILABLE         the renderer is busy; retry after a second
-//   INVALID_ARGUMENT    bad settings, parse error, or a page that does not exist
+//   INVALID_ARGUMENT    bad settings, parse error, a page that does not exist, more than 1000
+//                       files, or a label whose layout is too large
 //
 // Requests may be compressed (gzip or zstd); the decompressed message is capped at 100 MiB.
 // Keep one channel open and send many requests over it: HTTP/2 multiplexes them.

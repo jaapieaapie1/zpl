@@ -51,7 +51,7 @@ thread safe.
 
 ```java
 CaretlyClient client = CaretlyClient.builder()
-        .apiKey("zpl_test_...")             // default: CARETLY_API_KEY, else no key
+        .apiKey("zpl_test_...")             // default (null): CARETLY_API_KEY; "" sends no key
         .baseUrl("https://caretly.dev")     // default; point it at a self-hosted server
         .timeout(Duration.ofSeconds(30))    // per attempt; default 30 s
         .maxRetries(2)                      // default 2

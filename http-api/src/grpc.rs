@@ -16,9 +16,9 @@ use tonic::transport::server::TcpIncoming;
 use tonic::{Code, Request, Response, Status};
 use zpl_state_manager::{DEFAULT_DPMM, DPMM_VALUES};
 
-use crate::admission::{Admission, Shed};
+use crate::admission::{Admission, BodyOwner, Shed};
 use crate::billing::{Billing, Denied};
-use crate::{run_render, zpl_text, Failed, Format, Input, RenderError, MAX_BODY_BYTES, TEST_WATERMARK};
+use crate::{run_render, zpl_text, Failed, Format, Input, RenderError, MAX_BODY_BYTES, MAX_FILES, REQUEST_TIMEOUT, TEST_WATERMARK};
 
 pub mod proto {
     tonic::include_proto!("zpl.v1");
@@ -51,6 +51,7 @@ pub async fn serve(
     // Pings keep idle connections alive through the proxy and find dead ones.
     tonic::transport::Server::builder()
         .tcp_nodelay(true)
+        .timeout(REQUEST_TIMEOUT)
         .http2_keepalive_interval(Some(Duration::from_secs(30)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
         .add_service(service(billing, admission))
@@ -83,13 +84,34 @@ fn denied(denied: Denied) -> Status {
 }
 
 fn overloaded(shed: Shed) -> Status {
-    let message = match shed {
-        Shed::QueueFull => "The renderer is busy: too many requests are waiting. Retry after 1 s.",
-        Shed::WaitedTooLong => "The renderer is busy: the request waited too long. Retry after 1 s.",
+    let (code, message) = match shed {
+        Shed::QueueFull => {
+            (Code::Unavailable, "The renderer is busy: too many requests are waiting. Retry after 1 s.")
+        }
+        Shed::WaitedTooLong => {
+            (Code::Unavailable, "The renderer is busy: the request waited too long. Retry after 1 s.")
+        }
+        Shed::CallerBudget => (
+            Code::ResourceExhausted,
+            "Too much request data in flight from this client: wait for your other requests to finish. \
+             Retry after 1 s.",
+        ),
     };
     let mut headers = HeaderMap::new();
     headers.insert("retry-after", 1.into());
-    Status::with_metadata(Code::Unavailable, message, metadata(headers))
+    Status::with_metadata(code, message, metadata(headers))
+}
+
+/// Bytes `request`'s ZPL takes as text: outside UTF-8, bytes over 0x7F take two, and the
+/// bytes and the text are both held while converting.
+fn body_bytes(request: &RenderRequest) -> usize {
+    std::iter::once(&request.zpl)
+        .chain(request.files.iter().map(|file| &file.zpl))
+        .map(|zpl| match std::str::from_utf8(zpl) {
+            Ok(_) => zpl.len(),
+            Err(_) => 2 * zpl.len() + zpl.iter().filter(|&&b| b >= 0x80).count(),
+        })
+        .sum()
 }
 
 /// The settings and input of `request`, checked as `POST /render` checks its query.
@@ -105,6 +127,9 @@ fn read_request(request: RenderRequest) -> Result<(Input, Format, usize, u32), S
         dpmm if DPMM_VALUES.contains(&dpmm) => dpmm,
         _ => return Err(Status::invalid_argument("dpmm must be 6, 8, 12 or 24 (dots per millimetre)")),
     };
+    if request.files.len() > MAX_FILES {
+        return Err(Status::invalid_argument(format!("too many files: at most {MAX_FILES} per request")));
+    }
     let input = match (request.zpl.is_empty(), request.files.is_empty()) {
         (_, true) => Input::Label(zpl_text(request.zpl)),
         (true, false) => Input::Files(
@@ -126,6 +151,7 @@ fn read_request(request: RenderRequest) -> Result<(Input, Format, usize, u32), S
 #[tonic::async_trait]
 impl Renderer for RendererService {
     async fn render(&self, request: Request<RenderRequest>) -> Result<Response<RenderResponse>, Status> {
+        let peer = request.remote_addr();
         let (metadata_in, _, request) = request.into_parts();
         let headers = metadata_in.into_headers();
 
@@ -144,10 +170,19 @@ impl Renderer for RendererService {
         };
         let watermark = caller.as_ref().filter(|c| c.is_test()).map(|_| TEST_WATERMARK);
 
+        // tonic has the whole message in memory by now; it counts against the body budget
+        // shared with HTTP from here until the render is done.
+        let owner = match &caller {
+            Some(caller) => Some(BodyOwner::Key(caller.key_id)),
+            None => peer.map(|peer| BodyOwner::peer(peer.ip())),
+        };
+        let mut reservation = self.admission.body_reservation(owner.as_ref());
+        self.admission.reserve_body(&mut reservation, body_bytes(&request)).await.map_err(overloaded)?;
+
         let (input, format, page, dpmm) = read_request(request)?;
         let fingerprint_needed = caller.as_ref().is_some_and(|c| c.idempotency_key.is_some());
         let (_, rendered, fingerprint) =
-            match run_render(&self.admission, input, format, page, dpmm, watermark, fingerprint_needed).await {
+            match run_render(&self.admission, input, format, page, dpmm, watermark, fingerprint_needed, reservation).await {
                 Ok(ok) => ok,
                 Err(Failed::Shed { shed, .. }) => return Err(overloaded(shed)),
                 Err(Failed::Render(RenderError::Parse { file: None, message })) => {
@@ -161,13 +196,14 @@ impl Renderer for RendererService {
                         "page {page} out of range; the label has {page_count} page(s)"
                     )))
                 }
+                Err(Failed::Render(RenderError::TooLarge(message))) => return Err(Status::invalid_argument(message)),
                 Err(Failed::Render(RenderError::Encode(e))) => return Err(Status::internal(format!("encode error: {e}"))),
                 Err(Failed::Task(e)) => return Err(Status::internal(format!("render task failed: {e}"))),
             };
 
         let labels_billed = match (&self.billing, &caller) {
             (Some(billing), Some(caller)) => {
-                billing.record(caller, format.billed_labels(rendered.page_count), format.usage_kind(), fingerprint.as_ref())
+                billing.record(caller, format.billed_labels(rendered.page_count), format.name(), fingerprint.as_ref())
             }
             _ => 0,
         };
@@ -342,6 +378,28 @@ mod tests {
         assert_eq!(shed.metadata().get("retry-after").unwrap(), "1");
         drop(busy);
         assert!(client.render(label(ProtoFormat::Pdf)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn shares_the_body_budget() {
+        let admission = Arc::new(Admission::with_body_budget(2, 4, Duration::from_millis(50), 1 << 20));
+        let mut client = start(None, admission.clone()).await;
+        let owner = BodyOwner::peer("127.0.0.1".parse().unwrap());
+        let mut held = admission.body_reservation(Some(&owner));
+        admission.reserve_body(&mut held, 400 << 10).await.unwrap();
+        let limited = client.render(label(ProtoFormat::Pdf)).await.unwrap_err();
+        assert_eq!(limited.code(), Code::ResourceExhausted);
+        assert_eq!(limited.metadata().get("retry-after").unwrap(), "1");
+        drop(held);
+        assert!(client.render(label(ProtoFormat::Pdf)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn too_many_files() {
+        let mut client = start(None, open()).await;
+        let files = vec![ZplFile { name: String::new(), zpl: b"^XA^XZ".to_vec() }; MAX_FILES + 1];
+        let error = client.render(RenderRequest { files, ..Default::default() }).await.unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
     }
 
     #[tokio::test]

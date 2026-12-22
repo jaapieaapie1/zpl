@@ -4,6 +4,18 @@ All notable changes to `caretly/caretly` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- The API key is trimmed of surrounding whitespace (such as a trailing newline), and a key with
+  characters other than printable ASCII (including a zero-width space or other non-ASCII
+  character pasted from a document) is rejected in the constructor with a message that
+  does not quote it, instead of later by the HTTP library with one that does. A blank key sends
+  no `Authorization` header.
+- Transport exception messages never contain the API key, and an HTTP client exception whose
+  message (or chain) quotes the key is not kept as the `previous` exception.
+
 ## [0.1.0] - 2026-10-27
 
 ### Added

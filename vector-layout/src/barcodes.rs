@@ -1,20 +1,20 @@
 //! Barcodes (Code 128, Code 39) and QR codes as vector paths.
 //!
-//! Bars and QR modules are emitted as filled rectangles (`re` ... `f`). Geometry and placement
-//! mirror `png_renderer`'s `render_code128`, `render_code39` and `render_qr_code`: each symbol
-//! is laid out in a local, unrotated frame (origin top-left, y down, in dots) exactly like the
-//! PNG renderer's temporary image, and a `cm` maps that frame to where the PNG renderer places
-//! the rotated image.
+//! Bars and QR modules are filled rectangles. Geometry and placement mirror `png_renderer`'s
+//! `render_code128`, `render_code39` and `render_qr_code`: each symbol is laid out in a local,
+//! unrotated frame (origin top-left, y down, in dots) exactly like the PNG renderer's
+//! temporary image, and a transform maps that frame to where the PNG renderer places the
+//! rotated image.
 
 use crate::text;
-use crate::{Ctx, FontId};
+use crate::{Ctx, FillRule, FontId, Surface};
 use crate::matrix;
 use png_renderer::{GUARD_EXTENSION_BELOW, code128, guarded_line, qr};
 use zpl_parser::command::{Code128Mode, LinearKind, Orientation};
 use zpl_symbols::linear::{self, LinearSymbol, MsiCheck, Symbology};
 use zpl_state_manager::DrawInstruction;
 
-pub(crate) fn render(ctx: &mut Ctx, instruction: &DrawInstruction) {
+pub(crate) fn render<S: Surface>(ctx: &mut Ctx<S>, instruction: &DrawInstruction) {
     match instruction {
         DrawInstruction::DrawBarcode {
             x, y, bottom, right, data, orientation, height, module_width,
@@ -73,19 +73,19 @@ pub(crate) fn bars_placement(orientation: Orientation, (x, y, bottom, right): Or
     }
 }
 
-/// Fill `(x, y, w, h)` rects in black inside `matrix`, wrapped in `q`/`Q`.
-pub(crate) fn fill_rects(ctx: &mut Ctx, matrix: [f32; 6], rects: &[(f32, f32, f32, f32)]) {
+/// Fill `(x, y, w, h)` rects in ink inside `matrix`, in a saved graphics state.
+pub(crate) fn fill_rects<S: Surface>(ctx: &mut Ctx<S>, matrix: [f32; 6], rects: &[(f32, f32, f32, f32)]) {
     if rects.is_empty() {
         return;
     }
-    ctx.content.save_state();
-    ctx.content.transform(matrix);
-    ctx.content.set_fill_gray(ctx.ink);
+    ctx.surface.save();
+    ctx.surface.transform(matrix);
+    ctx.surface.set_fill(ctx.ink);
     for &(x, y, w, h) in rects {
-        ctx.content.rect(x, y, w, h);
+        ctx.surface.rect(x, y, w, h);
     }
-    ctx.content.fill_nonzero();
-    ctx.content.restore_state();
+    ctx.surface.fill(FillRule::NonZero);
+    ctx.surface.restore();
 }
 
 /// Space between the bars and an interpretation line (dots, matches Labelary): below them a
@@ -157,8 +157,8 @@ impl Interpretation {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_code128(
-    ctx: &mut Ctx, origin: Origin, data: &str, orientation: Orientation, height: u32,
+fn render_code128<S: Surface>(
+    ctx: &mut Ctx<S>, origin: Origin, data: &str, orientation: Orientation, height: u32,
     module_width: u32, print_line: bool, line_above: bool, mode: Code128Mode,
 ) {
     let code = code128::encode(data, mode);
@@ -207,9 +207,9 @@ fn render_code128(
     fill_rects(ctx, matrix, &rects);
 
     if show_text {
-        ctx.content.save_state();
-        ctx.content.transform(matrix);
-        ctx.content.set_fill_gray(ctx.ink);
+        ctx.surface.save();
+        ctx.surface.transform(matrix);
+        ctx.surface.set_fill(ctx.ink);
         match gs1 {
             Some(line) => text::show_text(ctx, FontId::Triumvirate, &code.text, line.x, baseline, line.em, line.em),
             None => {
@@ -217,7 +217,7 @@ fn render_code128(
                 text::show_text(ctx, FontId::DejaVuMono, &code.text, text_x, baseline, ip.size_x, ip.size_y);
             }
         }
-        ctx.content.restore_state();
+        ctx.surface.restore();
     }
 }
 
@@ -268,8 +268,8 @@ fn encode_linear(kind: LinearKind, data: &str) -> Option<LinearSymbol> {
 /// module widths OCR-B) goes below, or above
 /// when requested. EAN/UPC digits below the bars follow `png_renderer::guarded_line`.
 #[allow(clippy::too_many_arguments)]
-fn render_linear(
-    ctx: &mut Ctx, origin: Origin, kind: LinearKind, data: &str, orientation: Orientation, height: u32,
+fn render_linear<S: Surface>(
+    ctx: &mut Ctx<S>, origin: Origin, kind: LinearKind, data: &str, orientation: Orientation, height: u32,
     module_width: u32, ratio: f32, print_line: bool, line_above: bool,
 ) {
     let Some(symbol) = encode_linear(kind, data) else { return };
@@ -317,9 +317,9 @@ fn render_linear(
 
     if show_text {
         let baseline = if line_above { ip.digit_height } else { height as f32 + text_gap + ip.digit_height };
-        ctx.content.save_state();
-        ctx.content.transform(matrix);
-        ctx.content.set_fill_gray(ctx.ink);
+        ctx.surface.save();
+        ctx.surface.transform(matrix);
+        ctx.surface.set_fill(ctx.ink);
         if let Some(line) = &guarded {
             for &(c, x) in &line.digits {
                 let digit = c.encode_utf8(&mut [0; 4]).to_string();
@@ -339,13 +339,13 @@ fn render_linear(
                 text::show_text(ctx, ip.font, &seg.text, text_x, baseline, ip.size_x, ip.size_y);
             }
         }
-        ctx.content.restore_state();
+        ctx.surface.restore();
     }
 }
 
 /// ^BQ, module for module as the PNG renderer draws it (`png_renderer::qr`).
-fn render_qr_code(
-    ctx: &mut Ctx, (x, y, bottom, right): Origin, data: &str, magnification: u32, orientation: Orientation, mask: Option<u32>,
+fn render_qr_code<S: Surface>(
+    ctx: &mut Ctx<S>, (x, y, bottom, right): Origin, data: &str, magnification: u32, orientation: Orientation, mask: Option<u32>,
 ) {
     let Some(code) = qr::encode(data, mask) else { return };
     let size = code.size;
@@ -388,14 +388,8 @@ pub(crate) fn runs(bits: &[u8]) -> Vec<(usize, usize)> {
 mod tests {
     use super::*;
 
-    fn new_ctx() -> Ctx {
-        Ctx::new()
-    }
-
     fn content_of(instruction: DrawInstruction) -> String {
-        let mut ctx = new_ctx();
-        render(&mut ctx, &instruction);
-        String::from_utf8(ctx.content.finish().to_vec()).unwrap()
+        crate::record::ops(&[&instruction])
     }
 
     fn count_op(content: &str, op: &str) -> usize {

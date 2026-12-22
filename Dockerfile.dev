@@ -1,0 +1,62 @@
+# syntax=docker/dockerfile:1
+#
+# Development image of zpl-server, for caretly-local (and anyone iterating locally). Unlike
+# ./Dockerfile it builds for the machine's own architecture, keeps cargo's registry and
+# target directory in BuildKit cache mounts so a rebuild only recompiles what changed, and
+# builds the debug profile by default:
+#
+#   docker build -f Dockerfile.dev -t zpl:dev .                          # debug
+#   docker build -f Dockerfile.dev --build-arg PROFILE=release -t zpl:dev .
+#   docker build -f Dockerfile.dev --build-arg PLAYGROUND=1 -t zpl:dev .  # with /playground
+#
+# Same runtime as production (distroless cc, non-root, same paths and env), so it drops
+# into the production manifests unchanged.
+
+ARG RUST_VERSION=1.96.0
+# 0: /playground stays empty (the wasm build roughly doubles a rebuild). 1: build it.
+ARG PLAYGROUND=0
+
+FROM rust:${RUST_VERSION}-slim-bookworm AS chef
+WORKDIR /app
+
+################################################################################
+FROM chef AS build
+# dev (target/debug) or release, or any profile from Cargo.toml.
+ARG PROFILE=dev
+COPY . .
+RUN --mount=type=cache,id=zpl-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=zpl-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=zpl-target,target=/app/target,sharing=locked \
+    cargo build --profile "$PROFILE" --locked --package zpl-http-api --bin zpl-server \
+    && dir=$([ "$PROFILE" = dev ] && echo debug || echo "$PROFILE") \
+    && cp "target/$dir/zpl-server" /zpl-server
+
+################################################################################
+FROM chef AS playground-0
+RUN mkdir /playground
+
+FROM chef AS playground-1
+# wasm-bindgen-cli must match the wasm-bindgen version in Cargo.lock.
+RUN rustup target add wasm32-unknown-unknown \
+    && cargo install wasm-bindgen-cli --locked --version 0.2.106
+COPY . .
+RUN --mount=type=cache,id=zpl-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=zpl-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=zpl-target-wasm,target=/app/target,sharing=locked \
+    cargo build --release --locked --target wasm32-unknown-unknown --package zpl-wasm \
+    && wasm-bindgen --target web --no-typescript --out-dir zpl-wasm/www/pkg \
+        target/wasm32-unknown-unknown/release/zpl_wasm.wasm \
+    && mkdir /playground \
+    && cp -R zpl-wasm/www/. /playground/
+
+FROM playground-${PLAYGROUND} AS playground
+
+################################################################################
+FROM gcr.io/distroless/cc-debian12:nonroot AS final
+COPY --from=build /zpl-server /zpl-server
+COPY --from=playground /playground /playground
+ENV ZPL_API_ADDR=0.0.0.0:3000
+ENV ZPL_PLAYGROUND_DIR=/playground
+EXPOSE 3000
+USER nonroot
+ENTRYPOINT ["/zpl-server"]

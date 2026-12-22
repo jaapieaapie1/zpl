@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package zpl.v1;
 
-// Renders ZPL to PDF or PNG, like POST /render on the HTTP API.
+// Renders ZPL to PDF, PNG or SVG, like POST /render on the HTTP API.
 //
 // Authentication: metadata `authorization: Bearer <key>` (or `x-api-key: <key>`), with a
 // key from https://caretly.dev/console/keys. Optional `idempotency-key` metadata makes a
@@ -18,6 +18,8 @@ package zpl.v1;
 //   UNAVAILABLE         the renderer is busy; retry after a second
 //   INVALID_ARGUMENT    bad settings, parse error, a page that does not exist, more than 1000
 //                       files, or a label whose layout is too large
+//   OUT_OF_RANGE        the message exceeds 100 MiB
+//   DEADLINE_EXCEEDED   the message took too long to arrive
 //
 // Requests may be compressed (gzip or zstd); the decompressed message is capped at 100 MiB.
 // Keep one channel open and send many requests over it: HTTP/2 multiplexes them.
@@ -29,6 +31,7 @@ enum Format {
   FORMAT_UNSPECIFIED = 0; // PDF
   FORMAT_PDF = 1;
   FORMAT_PNG = 2;
+  FORMAT_SVG = 3;
 }
 
 message ZplFile {
@@ -44,16 +47,16 @@ message RenderRequest {
   // Several documents, each on a fresh printer, their pages one after the other.
   repeated ZplFile files = 2;
   Format format = 3;
-  // PNG only: the page to render, 1-based. 0 means 1.
+  // PNG and SVG only: the page to render, 1-based. 0 means 1.
   uint32 page = 4;
   // Printer resolution in dots per millimetre: 6, 8, 12 or 24. 0 means 8.
   uint32 dpmm = 5;
 }
 
 message RenderResponse {
-  // The PDF (every page) or PNG (one page).
+  // The PDF (every page), or PNG or SVG (one page).
   bytes data = 1;
-  // `application/pdf` or `image/png`.
+  // `application/pdf`, `image/png` or `image/svg+xml`.
   string content_type = 2;
   // Pages in the input, across all files.
   uint32 page_count = 3;

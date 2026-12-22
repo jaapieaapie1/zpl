@@ -440,7 +440,12 @@ async fn run_render(
     })
     .await;
     match result {
-        Ok(Ok((rendered, fingerprint))) => Ok((queue, rendered, fingerprint)),
+        Ok(Ok((rendered, fingerprint))) => {
+            let render_time = rendered.timings.iter().map(|(_, d)| *d).sum();
+            let files = rendered.file_page_counts.len();
+            telemetry::record_render(format, dpmm, files, rendered.page_count, queue, render_time);
+            Ok((queue, rendered, fingerprint))
+        }
         Ok(Err(e)) => Err(Failed::Render(e)),
         Err(e) => Err(Failed::Task(e.to_string())),
     }
@@ -696,10 +701,6 @@ async fn render(
     let read = start.elapsed();
 
     let fingerprint_needed = caller.as_ref().is_some_and(|c| c.idempotency_key.is_some());
-    let file_count = match &input {
-        Input::Label(_) => 1,
-        Input::Files(files) => files.len(),
-    };
     let multipart = matches!(input, Input::Files(_));
     let (queue, rendered, fingerprint) = match run_render(&admission, input, format, page, dpmm, watermark, fingerprint_needed, reservation).await {
         Ok(ok) => ok,
@@ -721,9 +722,6 @@ async fn render(
         Err(Failed::Render(RenderError::TooLarge(message))) => return error(StatusCode::UNPROCESSABLE_ENTITY, message),
         Err(Failed::Task(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, format!("render task failed: {e}")),
     };
-
-    let render_time = rendered.timings.iter().map(|(_, d)| *d).sum();
-    telemetry::record_render(format, dpmm, file_count, rendered.page_count, queue, render_time);
 
     let mut response = (
         [(header::CONTENT_TYPE, HeaderValue::from_static(format.content_type()))],

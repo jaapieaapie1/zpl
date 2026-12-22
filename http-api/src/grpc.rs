@@ -16,9 +16,13 @@ use tonic::transport::server::TcpIncoming;
 use tonic::{Code, Request, Response, Status};
 use zpl_state_manager::{DEFAULT_DPMM, DPMM_VALUES};
 
-use crate::admission::{Admission, BodyOwner, Shed};
+use crate::admission::{Admission, Shed};
 use crate::billing::{Billing, Denied};
 use crate::{run_render, zpl_text, Failed, Format, Input, RenderError, MAX_BODY_BYTES, MAX_FILES, REQUEST_TIMEOUT, TEST_WATERMARK};
+
+mod gate;
+
+pub use gate::Gate;
 
 pub mod proto {
     tonic::include_proto!("zpl.v1");
@@ -32,13 +36,19 @@ pub struct RendererService {
     admission: Arc<Admission>,
 }
 
-/// The `zpl.v1.Renderer` service, requiring API keys when `billing` is given.
-pub fn service(billing: Option<Arc<Billing>>, admission: Arc<Admission>) -> RendererServer<RendererService> {
-    RendererServer::new(RendererService { billing, admission })
+/// The `zpl.v1.Renderer` service, requiring API keys when `billing` is given, with a span
+/// per call when `traced`.
+pub fn service(
+    billing: Option<Arc<Billing>>,
+    admission: Arc<Admission>,
+    traced: bool,
+) -> Gate<RendererServer<RendererService>> {
+    let inner = RendererServer::new(RendererService { billing: billing.clone(), admission: admission.clone() })
         .max_decoding_message_size(MAX_BODY_BYTES)
         .max_encoding_message_size(usize::MAX)
         .accept_compressed(CompressionEncoding::Gzip)
-        .accept_compressed(CompressionEncoding::Zstd)
+        .accept_compressed(CompressionEncoding::Zstd);
+    Gate { inner, billing, admission, traced }
 }
 
 /// Serves [`service`] on `listener` until `shutdown` resolves, then lets open calls finish.
@@ -46,6 +56,7 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     billing: Option<Arc<Billing>>,
     admission: Arc<Admission>,
+    traced: bool,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error> {
     // Pings keep idle connections alive through the proxy and find dead ones.
@@ -54,7 +65,7 @@ pub async fn serve(
         .timeout(REQUEST_TIMEOUT)
         .http2_keepalive_interval(Some(Duration::from_secs(30)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
-        .add_service(service(billing, admission))
+        .add_service(service(billing, admission, traced))
         .serve_with_incoming_shutdown(TcpIncoming::from(listener).with_nodelay(Some(true)), shutdown)
         .await
 }
@@ -119,7 +130,8 @@ fn read_request(request: RenderRequest) -> Result<(Input, Format, usize, u32), S
     let format = match proto::Format::try_from(request.format) {
         Ok(proto::Format::Unspecified | proto::Format::Pdf) => Format::Pdf,
         Ok(proto::Format::Png) => Format::Png,
-        Err(_) => return Err(Status::invalid_argument(format!("unsupported format {}; use PDF or PNG", request.format))),
+        Ok(proto::Format::Svg) => Format::Svg,
+        Err(_) => return Err(Status::invalid_argument(format!("unsupported format {}; use PDF, PNG or SVG", request.format))),
     };
     let page = request.page.max(1) as usize;
     let dpmm = match request.dpmm {
@@ -151,32 +163,11 @@ fn read_request(request: RenderRequest) -> Result<(Input, Format, usize, u32), S
 #[tonic::async_trait]
 impl Renderer for RendererService {
     async fn render(&self, request: Request<RenderRequest>) -> Result<Response<RenderResponse>, Status> {
-        let peer = request.remote_addr();
-        let (metadata_in, _, request) = request.into_parts();
-        let headers = metadata_in.into_headers();
-
-        // Same order as HTTP: shedding before the rate limit, so UNAVAILABLE costs no token.
-        let (caller, quota) = match &self.billing {
-            Some(billing) => {
-                let caller = billing.check_key(&headers).map_err(denied)?;
-                self.admission.check().map_err(overloaded)?;
-                let quota = billing.take_token(&caller).map_err(denied)?;
-                (Some(caller), quota)
-            }
-            None => {
-                self.admission.check().map_err(overloaded)?;
-                (None, None)
-            }
+        let Some(gate::Admitted { caller, quota, mut reservation }) = gate::take_admitted(request.extensions()) else {
+            return Err(Status::internal("the request did not pass the gate"));
         };
+        let request = request.into_inner();
         let watermark = caller.as_ref().filter(|c| c.is_test()).map(|_| TEST_WATERMARK);
-
-        // tonic has the whole message in memory by now; it counts against the body budget
-        // shared with HTTP from here until the render is done.
-        let owner = match &caller {
-            Some(caller) => Some(BodyOwner::Key(caller.key_id)),
-            None => peer.map(|peer| BodyOwner::peer(peer.ip())),
-        };
-        let mut reservation = self.admission.body_reservation(owner.as_ref());
         self.admission.reserve_body(&mut reservation, body_bytes(&request)).await.map_err(overloaded)?;
 
         let (input, format, page, dpmm) = read_request(request)?;
@@ -226,6 +217,7 @@ mod tests {
     use super::proto::renderer_client::RendererClient;
     use super::proto::{Format as ProtoFormat, RenderRequest, ZplFile};
     use super::*;
+    use crate::admission::BodyOwner;
     use crate::console::tests::{KEYS, LIVE, TEST};
     use crate::console::{RevocationList, Verifier};
     use crate::rate_limit::RateLimiter;
@@ -236,11 +228,14 @@ mod tests {
 
     /// A server on a free port and a client channel to it.
     async fn start(billing: Option<Arc<Billing>>, admission: Arc<Admission>) -> RendererClient<Channel> {
+        RendererClient::new(connect(billing, admission).await).max_decoding_message_size(usize::MAX)
+    }
+
+    async fn connect(billing: Option<Arc<Billing>>, admission: Arc<Admission>) -> Channel {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, billing, admission, std::future::pending()));
-        let channel = Channel::from_shared(format!("http://{addr}")).unwrap().connect().await.unwrap();
-        RendererClient::new(channel).max_decoding_message_size(usize::MAX)
+        tokio::spawn(serve(listener, billing, admission, false, std::future::pending()));
+        Channel::from_shared(format!("http://{addr}")).unwrap().connect().await.unwrap()
     }
 
     fn open() -> Arc<Admission> {
@@ -268,6 +263,10 @@ mod tests {
         let png = client.render(label(ProtoFormat::Png)).await.unwrap().into_inner();
         assert!(png.data.starts_with(b"\x89PNG"));
         assert_eq!(png.content_type, "image/png");
+
+        let svg = client.render(label(ProtoFormat::Svg)).await.unwrap().into_inner();
+        assert!(svg.data.starts_with(b"<"));
+        assert_eq!((svg.content_type.as_str(), svg.page_count), ("image/svg+xml", 3));
 
         // The same bytes as the HTTP API's renderer.
         let direct = crate::render_label(std::str::from_utf8(LABEL).unwrap(), Format::Png, 1, DEFAULT_DPMM).unwrap();
@@ -392,6 +391,55 @@ mod tests {
         assert_eq!(limited.metadata().get("retry-after").unwrap(), "1");
         drop(held);
         assert!(client.render(label(ProtoFormat::Pdf)).await.is_ok());
+    }
+
+    /// Starts a call whose message never arrives in full.
+    async fn stalled_call(channel: Channel, key: Option<&str>) -> Status {
+        let mut grpc = tonic::client::Grpc::new(channel);
+        grpc.ready().await.unwrap();
+        let mut request = Request::new(futures_util::stream::pending());
+        if let Some(key) = key {
+            request.metadata_mut().insert("authorization", format!("Bearer {key}").parse().unwrap());
+        }
+        let codec = tonic_prost::ProstCodec::<RenderRequest, RenderResponse>::default();
+        let path = "/zpl.v1.Renderer/Render".parse().unwrap();
+        let call = grpc.client_streaming(request, path, codec);
+        tokio::time::timeout(Duration::from_secs(5), call).await.expect("answered without the message").unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn turned_away_before_the_message() {
+        let billing = Billing::with_rate_limit(Verifier::from_config(KEYS).unwrap(), None, RateLimiter::new(1, 1));
+        let admission = Arc::new(Admission::new(1, 0, Duration::from_secs(5)));
+        let channel = connect(Some(billing), admission.clone()).await;
+        assert_eq!(stalled_call(channel.clone(), None).await.code(), Code::Unauthenticated);
+        assert_eq!(stalled_call(channel.clone(), Some("zpl_live_nonsense")).await.code(), Code::Unauthenticated);
+        let busy = admission.admit(1).await.unwrap();
+        assert_eq!(stalled_call(channel.clone(), Some(LIVE)).await.code(), Code::Unavailable);
+        drop(busy);
+        let mut client = RendererClient::new(channel.clone());
+        client.render(with_key(LIVE, label(ProtoFormat::Pdf))).await.unwrap();
+        assert_eq!(stalled_call(channel, Some(LIVE)).await.code(), Code::ResourceExhausted);
+    }
+
+    #[tokio::test]
+    async fn inflates_within_the_limits() {
+        for encoding in [CompressionEncoding::Gzip, CompressionEncoding::Zstd] {
+            let admission = Arc::new(Admission::with_body_budget(2, 4, Duration::from_millis(50), 4 << 20));
+            let free = admission.available_body_units();
+            let mut client = start(None, admission.clone()).await.send_compressed(encoding);
+            let bomb = RenderRequest { zpl: vec![b' '; MAX_BODY_BYTES + 1], ..Default::default() };
+            assert_eq!(client.render(bomb).await.unwrap_err().code(), Code::OutOfRange);
+
+            let owner = BodyOwner::peer("127.0.0.1".parse().unwrap());
+            let mut held = admission.body_reservation(Some(&owner));
+            admission.reserve_body(&mut held, 1 << 20).await.unwrap();
+            let large = RenderRequest { zpl: vec![b' '; 1 << 20], ..Default::default() };
+            assert_eq!(client.render(large.clone()).await.unwrap_err().code(), Code::ResourceExhausted);
+            drop(held);
+            client.render(large).await.unwrap();
+            assert_eq!(admission.available_body_units(), free);
+        }
     }
 
     #[tokio::test]

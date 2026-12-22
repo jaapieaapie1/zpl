@@ -194,10 +194,7 @@ pub async fn trace_request(request: Request, next: Next) -> Response {
         zpl.queue_ms = Empty,
         zpl.render_ms = Empty,
     );
-    let parent = opentelemetry::global::get_text_map_propagator(|propagator| {
-        propagator.extract(&HeaderExtractor(request.headers()))
-    });
-    let _ = span.set_parent(parent);
+    continue_trace(&span, &HeaderExtractor(request.headers()));
 
     let response = next.run(request).instrument(span.clone()).await;
     let status = response.status();
@@ -206,6 +203,46 @@ pub async fn trace_request(request: Request, next: Next) -> Response {
         span.record("otel.status_code", "error");
     }
     response
+}
+
+fn continue_trace(span: &tracing::Span, headers: &HeaderExtractor) {
+    let parent = opentelemetry::global::get_text_map_propagator(|propagator| propagator.extract(headers));
+    let _ = span.set_parent(parent);
+}
+
+/// A server span for a gRPC render, like [`trace_request`]'s for HTTP.
+pub(crate) fn grpc_span(headers: &HeaderExtractor) -> tracing::Span {
+    let span = tracing::info_span!(
+        "request",
+        otel.name = "zpl.v1.Renderer/Render",
+        otel.kind = "server",
+        otel.status_code = Empty,
+        rpc.system = "grpc",
+        rpc.service = "zpl.v1.Renderer",
+        rpc.method = "Render",
+        rpc.grpc.status_code = Empty,
+        zpl.format = Empty,
+        zpl.dpmm = Empty,
+        zpl.files = Empty,
+        zpl.labels = Empty,
+        zpl.queue_ms = Empty,
+        zpl.render_ms = Empty,
+    );
+    continue_trace(&span, headers);
+    span
+}
+
+/// Adds the call's status: in the response head for an error, absent (so OK) otherwise.
+pub(crate) fn record_grpc_status(span: &tracing::Span, headers: &axum::http::HeaderMap) {
+    use tonic::Code;
+    let code = headers.get("grpc-status").map_or(Code::Ok, |v| Code::from_bytes(v.as_bytes()));
+    span.record("rpc.grpc.status_code", code as i32);
+    if matches!(
+        code,
+        Code::Unknown | Code::DeadlineExceeded | Code::Unimplemented | Code::Internal | Code::Unavailable | Code::DataLoss
+    ) {
+        span.record("otel.status_code", "error");
+    }
 }
 
 /// Adds what was rendered to the request's span (if it is traced).

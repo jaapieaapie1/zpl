@@ -72,7 +72,7 @@ async fn main() {
 
     let admission = std::sync::Arc::new(admission);
     let grpc = grpc_listener
-        .map(|listener| tokio::spawn(serve_grpc(listener, billing.clone(), admission.clone())));
+        .map(|listener| tokio::spawn(serve_grpc(listener, billing.clone(), admission.clone(), telemetry.enabled())));
     let mut router = zpl_http_api::router_with_admission(&zpl_http_api::playground_dir(), billing, admission);
     if telemetry.enabled() {
         router = router.layer(axum::middleware::from_fn(zpl_http_api::telemetry::trace_request));
@@ -117,13 +117,14 @@ async fn serve_grpc(
     listener: tokio::net::TcpListener,
     billing: Option<std::sync::Arc<zpl_http_api::billing::Billing>>,
     admission: std::sync::Arc<zpl_http_api::admission::Admission>,
+    traced: bool,
 ) {
     let drained = async {
         shutdown_signal().await;
         tokio::time::sleep(DRAIN_TIMEOUT).await;
     };
     tokio::select! {
-        result = zpl_http_api::grpc::serve(listener, billing, admission, shutdown_signal()) => {
+        result = zpl_http_api::grpc::serve(listener, billing, admission, traced, shutdown_signal()) => {
             if let Err(e) = result {
                 tracing::error!("gRPC server error: {e}");
             }

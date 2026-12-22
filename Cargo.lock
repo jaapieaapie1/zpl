@@ -693,6 +693,8 @@ dependencies = [
  "compression-core",
  "flate2",
  "memchr",
+ "zstd",
+ "zstd-safe",
 ]
 
 [[package]]
@@ -4901,6 +4903,7 @@ dependencies = [
 name = "zpl-http-api"
 version = "0.1.0"
 dependencies = [
+ "async-compression",
  "async-trait",
  "axum",
  "base64 0.22.1",
@@ -4928,6 +4931,7 @@ dependencies = [
  "serde_json",
  "svg-renderer",
  "tokio",
+ "tokio-util",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
